@@ -248,6 +248,17 @@ pub fn shell_open_path(hwnd: HWND, path: &Path) {
     }
 }
 
+pub fn shell_open_url(hwnd: HWND, url: &str) {
+    if !crate::updates::is_http_url(url) {
+        return;
+    }
+    let op = to_wide("open");
+    let target = to_wide(url);
+    unsafe {
+        ShellExecuteW(hwnd, op.as_ptr(), target.as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
 pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

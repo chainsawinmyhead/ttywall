@@ -24,6 +24,7 @@ use crate::renderer::{DisplayMode, FontPreset, IslandContent, IslandSize, Island
 use crate::taskbar_fx::TaskbarStyle;
 use crate::terminal::{Cell, rgb};
 use crate::tray;
+use crate::updates::{CheckStatus, CURRENT_VERSION, REPO_URL, UpdateSnapshot};
 
 #[derive(Clone)]
 pub enum PanelCommand {
@@ -67,6 +68,10 @@ pub enum PanelCommand {
     ToggleAutostart,
     OpenFolder,
     OpenLog,
+    CheckUpdates,
+    OpenUrl(String),
+    DismissUpdate(String),
+    DismissNotice(String),
     MinimizeToTaskbar,
     Exit,
 }
@@ -114,6 +119,9 @@ pub struct PanelView<'a> {
     pub hide_icons: bool,
     pub paused: bool,
     pub autostart: bool,
+    pub update: &'a UpdateSnapshot,
+    pub dismissed_update: &'a str,
+    pub dismissed_notice: &'a str,
 }
 
 struct HitRect {
@@ -1171,11 +1179,91 @@ impl ControlPanel {
         self.round(RECT { left: right, top: by as i32, right: right + self.px(3), bottom: (by + bar) as i32 }, self.pxf(1.5), HAIR);
     }
 
+    unsafe fn paint_notice_banners(
+        &mut self,
+        dc: HDC,
+        v: &PanelView,
+        x0: i32,
+        mut y: i32,
+        right: i32,
+        f_small: HFONT,
+    ) -> i32 {
+        let en = v.lang == Lang::En;
+        let mut items: Vec<(&str, String, String, u32, PanelCommand)> = Vec::new();
+        if let Some((tag, url)) = v.update.available_update() {
+            if v.dismissed_update != tag {
+                let lbl = if en {
+                    format!("update {} available · download ↗", tag)
+                } else {
+                    format!("доступно обновление {} · скачать ↗", tag)
+                };
+                items.push((
+                    "upd",
+                    lbl,
+                    url.to_string(),
+                    rgb(120, 180, 255),
+                    PanelCommand::DismissUpdate(tag.to_string()),
+                ));
+            }
+        }
+        if let Some(msg) = v.update.notice_text.as_deref() {
+            if !msg.is_empty() && v.dismissed_notice != msg {
+                let has_url = v.update.notice_url.is_some();
+                let lbl = if has_url {
+                    format!("{} ↗", msg)
+                } else {
+                    msg.to_string()
+                };
+                let url = v.update.notice_url.as_deref().unwrap_or(REPO_URL).to_string();
+                items.push((
+                    "not",
+                    lbl,
+                    url,
+                    rgb(235, 195, 105),
+                    PanelCommand::DismissNotice(msg.to_string()),
+                ));
+            }
+        }
+        let bh = self.px(32);
+        for (tag, lbl, url, accent, dismiss_cmd) in items {
+            let rc = RECT { left: x0, top: y, right, bottom: y + bh };
+            let k_open = key_of("banner_open", tag);
+            let a = self.hover_amount(k_open);
+            self.round(rc, self.pxf(8.0), lerp_rgb(SURFACE, HOVER_BG, a));
+            self.round_stroke(rc, self.pxf(8.0), 1.0, HAIR);
+            let bar = RECT {
+                left: rc.left + self.px(6),
+                top: rc.top + self.px(7),
+                right: rc.left + self.px(9),
+                bottom: rc.bottom - self.px(7),
+            };
+            self.round(bar, self.pxf(1.5), accent);
+
+            let close_w = self.px(26);
+            let close_rc = RECT { left: rc.right - close_w, ..rc };
+            let body_rc = RECT {
+                left: rc.left + self.px(16),
+                right: close_rc.left - self.px(4),
+                ..rc
+            };
+            text(dc, body_rc, &lbl, TEXT, f_small, DT_LEFT);
+            self.hit(body_rc, k_open, PanelCommand::OpenUrl(url));
+
+            let k_x = key_of("banner_x", tag);
+            let col_x = lerp_rgb(MUTED, TEXT, self.hover_amount(k_x));
+            text(dc, close_rc, "×", col_x, f_small, DT_CENTER);
+            self.hit(close_rc, k_x, dismiss_cmd);
+            y += bh + self.px(8);
+        }
+        y
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn paint_library(&mut self, dc: HDC, v: &PanelView, x0: i32, hdr_h: i32, cw: i32, view: RECT, f_body: HFONT, f_small: HFONT, dual: bool) {
         let off = self.scroll_anim[0].round() as i32;
         let top = hdr_h + self.px(14);
         let mut y = top - off;
+        y = self.paint_notice_banners(dc, v, x0, y, x0 + cw, f_small);
         let en = v.lang == Lang::En;
         let bar_h = self.px(32);
         if dual && v.second_mode == SecondMonitorMode::Independent {
@@ -1328,6 +1416,7 @@ impl ControlPanel {
         let right = x0 + cw;
         let ctrl_w = (cw - self.px(180)).min(self.px(360));
         let mut y = hdr_h + self.px(4) - off;
+        y = self.paint_notice_banners(dc, v, x0, y + self.px(6), right, f_small) - self.px(6);
         let edit_m1 = dual && self.selected_monitor_tab == 1;
         let (dm, fp, sm, isl, isz, ist, ic, ib, ihide) = if edit_m1 {
             (v.mode1, v.font1, v.sleep_mode1, v.island1, v.island_size1, v.island_style1, v.island_content1, v.island_bass1, v.island_auto_hide1)
@@ -1403,6 +1492,7 @@ impl ControlPanel {
             ("hide_icons", t("скрыть значки", "hide icons").into()),
             ("clear_tb", t("прозрачный таскбар", "clear taskbar").into()),
             ("autostart", t("автозапуск", "autostart").into()),
+            ("updates", t("обновления", "updates").into()),
         ];
         sections.push((t("система", "system"), sec_sys));
 
@@ -1585,6 +1675,47 @@ impl ControlPanel {
                         self.switch(row, right, id, on, PanelCommand::SetTaskbarStyle(next));
                     }
                     "autostart" => self.switch(row, right, id, v.autostart, PanelCommand::ToggleAutostart),
+                    "updates" => {
+                        let (lbl, col, cmd) = if let Some((tag, url)) = v.update.available_update() {
+                            let s = if en {
+                                format!("{} available · download ↗", tag)
+                            } else {
+                                format!("{} доступен · скачать ↗", tag)
+                            };
+                            (s, rgb(120, 180, 255), PanelCommand::OpenUrl(url.to_string()))
+                        } else {
+                            let s = match v.update.status {
+                                CheckStatus::Checking => {
+                                    t("проверка...", "checking...").to_string()
+                                }
+                                CheckStatus::Checked => {
+                                    if en {
+                                        format!("v{} · up to date", CURRENT_VERSION)
+                                    } else {
+                                        format!("v{} · актуально", CURRENT_VERSION)
+                                    }
+                                }
+                                CheckStatus::Offline => {
+                                    if en {
+                                        format!("v{} · offline (retry)", CURRENT_VERSION)
+                                    } else {
+                                        format!("v{} · нет сети (повтор)", CURRENT_VERSION)
+                                    }
+                                }
+                                CheckStatus::Idle => {
+                                    if en {
+                                        format!("v{} · check", CURRENT_VERSION)
+                                    } else {
+                                        format!("v{} · проверить", CURRENT_VERSION)
+                                    }
+                                }
+                            };
+                            (s, SOFT, PanelCommand::CheckUpdates)
+                        };
+                        let bw = text_width(dc, &lbl, f_small).max(self.px(60));
+                        let brc = RECT { left: right - bw, top: row.top, right, bottom: row.bottom };
+                        self.text_button(dc, brc, &lbl, f_small, col, cmd, DT_RIGHT);
+                    }
                     _ => {
                         let i = active_preset.unwrap_or(0);
                         let cur = presets::ink_of(i);

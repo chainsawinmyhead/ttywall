@@ -15,6 +15,7 @@ mod renderer;
 mod taskbar_fx;
 mod terminal;
 mod tray;
+mod updates;
 mod welcome;
 mod widget;
 
@@ -61,6 +62,7 @@ use renderer::{
 };
 use taskbar_fx::TaskbarStyle;
 use terminal::TerminalBuffer;
+use updates::{UpdateSnapshot, Updater, WM_APP_UPDATE};
 use widget::{TaskbarWidget, WM_APP_TRAY};
 
 const TIMER_FRAME: usize = 1;
@@ -153,6 +155,10 @@ struct AppState {
     track_progress: Option<f32>,
     vsync: Option<vsync::Vsync>,
     hide_icons: bool,
+    updater: Option<Updater>,
+    update_snap: UpdateSnapshot,
+    dismissed_update: String,
+    dismissed_notice: String,
     audio: Option<audio::AudioMeter>,
     audio_bands: audio::AudioBands,
 
@@ -359,6 +365,8 @@ impl AppState {
             island_auto_hide0: self.island_auto_hide0,
             island_auto_hide1: self.island_auto_hide1,
             hide_icons: self.hide_icons,
+            dismissed_update: self.dismissed_update.clone(),
+            dismissed_notice: self.dismissed_notice.clone(),
         };
         config::save(&cfg);
     }
@@ -1789,6 +1797,8 @@ impl AppState {
                     self.clock_12h = d.clock_12h;
                     self.globe_city = d.globe_city;
                     self.island_smart = d.island_smart;
+                    self.dismissed_update = d.dismissed_update;
+                    self.dismissed_notice = d.dismissed_notice;
                     presets::set_clock_opts(self.clock_seconds, self.clock_12h);
                     presets::set_globe_city(self.globe_city);
                     presets::set_audio_react(self.audio_react, 0.0);
@@ -1815,6 +1825,24 @@ impl AppState {
                 self.save_config();
                 self.invalidate_panel();
             }
+            PanelCommand::CheckUpdates => {
+                if let Some(u) = &self.updater {
+                    u.check_now();
+                    self.update_snap = u.snapshot();
+                    self.invalidate_panel();
+                }
+            }
+            PanelCommand::OpenUrl(url) => tray::shell_open_url(self.controller_hwnd, &url),
+            PanelCommand::DismissUpdate(tag) => {
+                self.dismissed_update = tag;
+                self.save_config();
+                self.invalidate_panel();
+            }
+            PanelCommand::DismissNotice(msg) => {
+                self.dismissed_notice = msg;
+                self.save_config();
+                self.invalidate_panel();
+            }
 
             PanelCommand::Exit => unsafe {
                 DestroyWindow(self.controller_hwnd);
@@ -1831,6 +1859,7 @@ impl AppState {
             KillTimer(self.controller_hwnd, TIMER_PANEL);
         }
         taskbar_fx::detach_on_exit();
+        self.updater = None;
         if self.hide_icons {
             desktop::set_desktop_icons_visible(true);
         }
@@ -2021,6 +2050,9 @@ unsafe extern "system" fn controller_wnd_proc(
                             island_auto_hide1: app.island_auto_hide1,
                             lyrics_offset: app.lyrics.offset(),
                             hide_icons: app.hide_icons,
+                            update: &app.update_snap,
+                            dismissed_update: &app.dismissed_update,
+                            dismissed_notice: &app.dismissed_notice,
                         };
                         app.panel.paint(hwnd, hdc, dpi, &view);
                     }
@@ -2204,6 +2236,19 @@ unsafe extern "system" fn controller_wnd_proc(
                             v.ack();
                         }
                         app.on_panel_tick();
+                    }
+                }
+            });
+            0
+        }
+        x if x == WM_APP_UPDATE => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        if let Some(u) = &app.updater {
+                            app.update_snap = u.snapshot();
+                            app.invalidate_panel();
+                        }
                     }
                 }
             });
@@ -2677,6 +2722,10 @@ fn main() {
             track_progress: None,
             vsync: None,
             hide_icons: saved_cfg.hide_icons,
+            updater: None,
+            update_snap: UpdateSnapshot::default(),
+            dismissed_update: saved_cfg.dismissed_update.clone(),
+            dismissed_notice: saved_cfg.dismissed_notice.clone(),
             audio: None,
             audio_bands: audio::AudioBands::default(),
             user_paused: false,
@@ -2715,6 +2764,7 @@ fn main() {
         app.widget.set_lang(app.lang);
         app.attach_wallpaper_window();
         app.widget.attach(controller_hwnd);
+        app.updater = Some(Updater::start(controller_hwnd));
 
         if app.taskbar_style != TaskbarStyle::Normal {
             taskbar_fx::apply_taskbar_style(app.taskbar_style);
