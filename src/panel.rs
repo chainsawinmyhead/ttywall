@@ -1,0 +1,1670 @@
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::mem::{size_of, zeroed};
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::time::Instant;
+
+use windows_sys::Win32::Foundation::{HWND, RECT, SIZE};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, GdiFlush, GetDC, GetTextExtentPoint32W, GetTextFaceW, HBITMAP, HDC,
+    HFONT, HGDIOBJ, IntersectClipRect, ReleaseDC, SRCCOPY, SelectClipRgn, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+use crate::config::{Lang, SleepMode};
+use crate::desktop::SecondMonitorMode;
+use crate::presets::{self, PRESETS};
+use crate::renderer::{DisplayMode, FontPreset, IslandContent, IslandSize, IslandStyle};
+use crate::taskbar_fx::TaskbarStyle;
+use crate::terminal::{Cell, rgb};
+use crate::tray;
+
+#[derive(Clone)]
+pub enum PanelCommand {
+    SelectTab(usize),
+    SelectMonitorTab(usize),
+    SelectScript(PathBuf),
+    DeleteScript(PathBuf),
+    ImportBat,
+    ToggleLang,
+    SetSecondMonitor(SecondMonitorMode),
+    SetDisplayMode(DisplayMode),
+    SetFontPreset(FontPreset),
+    SetFpsCap(u32),
+    AnimSpeedStep(f32),
+    ToggleAudioReact,
+    SetAutoRotate(u32),
+    ToggleClockSeconds,
+    ToggleClock12h,
+    GlobeCityStep(i32),
+    SetTaskbarStyle(TaskbarStyle),
+    SetSleepMode(SleepMode),
+    TogglePicker(u8),
+    SetInk(usize, Option<u32>),
+    SetBg(Option<u32>),
+    SetDesk(Option<u32>),
+    ToggleLyrics,
+    LyricGlowStep(i32),
+    SetLyricGlowColor(Option<u32>),
+    ToggleDynamicIsland,
+    ToggleIslandBass,
+    ToggleIslandAutoHide,
+    ToggleIslandSmart,
+    SetIslandContent(IslandContent),
+    SetIslandSize(IslandSize),
+    SetIslandStyle(IslandStyle),
+    LyricsNudge(f32),
+    ToggleDesktopIcons,
+    ResetSettings,
+    TogglePause,
+    Restart,
+    ToggleAutostart,
+    OpenFolder,
+    OpenLog,
+    MinimizeToTaskbar,
+    Exit,
+}
+
+pub struct PanelView<'a> {
+    pub lang: Lang,
+    pub scripts: &'a [PathBuf],
+    pub active0: Option<&'a Path>,
+    pub active1: Option<&'a Path>,
+    pub monitor_count: usize,
+    pub second_mode: SecondMonitorMode,
+    pub mode0: DisplayMode,
+    pub mode1: DisplayMode,
+    pub font0: FontPreset,
+    pub font1: FontPreset,
+    pub fps_cap: u32,
+    pub anim_speed: f32,
+    pub audio_react: bool,
+    pub auto_rotate_mins: u32,
+    pub clock_seconds: bool,
+    pub clock_12h: bool,
+    pub globe_city: u8,
+    pub island_smart: bool,
+    pub taskbar_style: TaskbarStyle,
+    pub sleep_mode0: SleepMode,
+    pub sleep_mode1: SleepMode,
+    pub bg: Option<u32>,
+    pub desk: Option<u32>,
+    pub lyrics_on: bool,
+    pub lyric_glow: u32,
+    pub lyric_glow_color: Option<u32>,
+    pub island0: bool,
+    pub island1: bool,
+    pub island_size0: IslandSize,
+    pub island_size1: IslandSize,
+    pub island_style0: IslandStyle,
+    pub island_style1: IslandStyle,
+    pub island_content0: IslandContent,
+    pub island_content1: IslandContent,
+    pub island_bass0: bool,
+    pub island_bass1: bool,
+    pub island_auto_hide0: bool,
+    pub island_auto_hide1: bool,
+    pub lyrics_offset: Option<f32>,
+    pub hide_icons: bool,
+    pub paused: bool,
+    pub autostart: bool,
+}
+
+struct HitRect {
+
+    rect: RECT,
+    key: u64,
+    cmd: PanelCommand,
+}
+
+const TW: usize = 80;
+const TH: usize = 45;
+const THUMB_T: f32 = 6.0;
+
+const FEATURED_BATS: &[(&str, &str, &str)] = &[
+    ("canal_breeze.bat", "уютный канал и ива", "cozy canal & willow"),
+    ("flower.bat", "3d роза", "3d rose"),
+    ("lofi_rain_room.bat", "лофай-комната в дождь", "lofi rain room"),
+];
+
+const CANAL_THUMB: &[u8] = include_bytes!("../wallpapers/canal_breeze.rgb");
+const LOFI_THUMB: &[u8] = include_bytes!("../wallpapers/lofi_rain_room.rgb");
+
+fn is_featured_bat(p: &Path) -> bool {
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    FEATURED_BATS.iter().any(|(f, _, _)| f.eq_ignore_ascii_case(name))
+}
+
+fn featured_bat_path(scripts: &[PathBuf], file_name: &str) -> PathBuf {
+    scripts
+        .iter()
+        .find(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(file_name)))
+        .cloned()
+        .unwrap_or_else(|| crate::logger::app_data_dir().join("wallpapers").join(file_name))
+}
+const PICKER_INK: u8 = 0;
+const PICKER_BG: u8 = 1;
+const PICKER_DESK: u8 = 2;
+const PICKER_LYRIC: u8 = 3;
+pub const DEFAULT_DESK: u32 = 0x0A0C10;
+pub const DEFAULT_LYRIC_GLOW: u32 = 0xFF_FF_FF;
+
+const BG: u32 = rgb(16, 17, 20);
+const SURFACE: u32 = rgb(24, 25, 29);
+const HAIR: u32 = rgb(36, 38, 44);
+const SEG_ON: u32 = rgb(48, 50, 57);
+const HOVER_BG: u32 = rgb(29, 31, 36);
+const TEXT: u32 = rgb(232, 233, 236);
+const SOFT: u32 = rgb(176, 179, 186);
+const MUTED: u32 = rgb(116, 119, 128);
+const DANGER: u32 = rgb(236, 110, 110);
+
+struct Fonts {
+    dpi: u32,
+    title: HFONT,
+    tab: HFONT,
+    body: HFONT,
+    small: HFONT,
+}
+
+struct Picker {
+    target: u8,
+    preset: usize,
+    hsv: (f32, f32, f32),
+    sv_rc: RECT,
+    hue_rc: RECT,
+    drag: Option<u8>,
+    synced: bool,
+}
+
+pub struct ControlPanel {
+    hit_rects: Vec<HitRect>,
+    pub selected_monitor_tab: usize,
+    pub tab: usize,
+    pub drag_bar_bottom: i32,
+    pub caret_on: bool,
+    s: f32,
+    hover_key: Option<u64>,
+    hover_a: f32,
+    prev_key: Option<u64>,
+    prev_a: f32,
+    hover_preset: bool,
+    tab_anim: f32,
+    anims: HashMap<u64, (f32, f32)>,
+    scroll: [f32; 2],
+    scroll_anim: [f32; 2],
+    max_scroll: [f32; 2],
+    last_tick: Option<Instant>,
+    live_t: f32,
+    reset_armed: Option<Instant>,
+    picker: Option<Picker>,
+    thumbs: Vec<Option<Vec<u32>>>,
+    thumb_size: (i32, i32),
+    fonts: Option<Fonts>,
+    mem_dc: HDC,
+    mem_bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    bits: *mut u32,
+    clip: RECT,
+    buf_w: i32,
+    buf_h: i32,
+}
+
+fn key_of(a: &str, b: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    a.hash(&mut h);
+    b.hash(&mut h);
+    h.finish()
+}
+
+fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |s: u32| -> u32 {
+        let x = ((a >> s) & 0xff) as f32;
+        let y = ((b >> s) & 0xff) as f32;
+        ((x + (y - x) * t).round() as u32) << s
+    };
+    ch(0) | ch(8) | ch(16)
+}
+
+fn packed_to_colorref(c: u32) -> u32 {
+    let (r, g, b) = presets::unpack(c);
+    rgb(r, g, b)
+}
+
+fn ease(cur: &mut f32, target: f32, dt: f32) -> bool {
+    let d = target - *cur;
+    if d.abs() < 0.002 {
+        *cur = target;
+        return false;
+    }
+    *cur += d * (1.0 - (-dt * 16.0).exp());
+    true
+}
+
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> (u8, u8, u8) {
+    let f = |n: f32| {
+        let k = (n + h * 6.0) % 6.0;
+        v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
+    };
+    let c = |x: f32| (x * 255.0).round().clamp(0.0, 255.0) as u8;
+    (c(f(5.0)), c(f(3.0)), c(f(1.0)))
+}
+
+fn rgb_to_hsv(c: (u8, u8, u8)) -> (f32, f32, f32) {
+    let (r, g, b) = (c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let d = max - r.min(g).min(b);
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    (h, if max == 0.0 { 0.0 } else { d / max }, max)
+}
+
+fn cell_rgb(c: &Cell) -> [f32; 3] {
+    let k = match c.ch {
+        ' ' => 0.0,
+        '░' => 0.25,
+        '▒' => 0.5,
+        '▓' => 0.75,
+        '█' => 1.0,
+        '.' | '·' | ',' | '-' | ':' => 0.3,
+        _ => 0.6,
+    };
+    let m = lerp_rgb(c.bg, c.fg, k);
+    [(m & 0xff) as f32, ((m >> 8) & 0xff) as f32, ((m >> 16) & 0xff) as f32]
+}
+
+fn thumb_source(i: usize, t: f32) -> Vec<[f32; 3]> {
+    let (cols, rows) = (TW * 2, TH);
+    let mut cells = Vec::new();
+    presets::fill(i, cols, rows, t, &mut cells);
+    let mut px = Vec::with_capacity(TW * TH);
+    for y in 0..TH {
+        for x in 0..TW {
+            let a = cell_rgb(&cells[y * cols + x * 2]);
+            let b = cell_rgb(&cells[y * cols + x * 2 + 1]);
+            px.push([(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5]);
+        }
+    }
+    px
+}
+
+fn rgb_thumb_source(raw: &[u8]) -> Vec<[f32; 3]> {
+    let mut px = Vec::with_capacity(TW * TH);
+    for i in 0..(TW * TH) {
+        let o = i * 3;
+        if o + 2 < raw.len() {
+            px.push([raw[o] as f32, raw[o + 1] as f32, raw[o + 2] as f32]);
+        } else {
+            px.push([14.0, 15.0, 18.0]);
+        }
+    }
+    px
+}
+
+fn featured_thumb_source(fi: usize, t: f32, animated: bool) -> Vec<[f32; 3]> {
+    match FEATURED_BATS[fi].0 {
+        "canal_breeze.bat" => {
+            let mut px = rgb_thumb_source(CANAL_THUMB);
+            if animated {
+                for y in 38..TH {
+                    let wave = (y as f32 * 1.15 - t * 2.8).sin() * 0.5 + 0.5;
+                    for x in 0..TW {
+                        let sh = ((x as f32 * 0.14 + t * 2.1).sin() * (y as f32 * 1.6 - t * 3.1).sin()).max(0.0);
+                        let k = (sh * wave * 0.35).clamp(0.0, 0.35);
+                        let p = &mut px[y * TW + x];
+                        p[0] += (196.0 - p[0]) * k;
+                        p[1] += (226.0 - p[1]) * k;
+                        p[2] += (220.0 - p[2]) * k;
+                    }
+                }
+            }
+            px
+        }
+        "lofi_rain_room.bat" => {
+            let mut px = rgb_thumb_source(LOFI_THUMB);
+            if animated {
+                for i in 0..14 {
+                    let phase = (i as f32 * 0.17 + t * (0.65 + (i % 4) as f32 * 0.14)).fract();
+                    let rx = (3.0 + ((i * 23) % 52) as f32 - phase * 6.0).round() as i32;
+                    let ry = (4.0 + phase * 27.0).round() as i32;
+                    for k in 0..2 {
+                        let x = rx - k;
+                        let y = ry + k;
+                        if (2..56).contains(&x) && (4..31).contains(&y) {
+                            let p = &mut px[y as usize * TW + x as usize];
+                            if p[0] < 105.0 && p[2] < 120.0 {
+                                p[0] += (204.0 - p[0]) * 0.65;
+                                p[1] += (188.0 - p[1]) * 0.65;
+                                p[2] += (224.0 - p[2]) * 0.65;
+                            }
+                        }
+                    }
+                }
+                let beacon = 0.35 + 0.65 * (t * 3.14).sin().max(0.0);
+                let b = &mut px[8 * TW + 14];
+                b[0] += (255.0 - b[0]) * beacon;
+                b[1] += (196.0 - b[1]) * beacon;
+                b[2] += (132.0 - b[2]) * beacon;
+            }
+            px
+        }
+        _ => {
+            let mut px = vec![[12.0, 12.0, 15.0]; TW * TH];
+            let rot = t * 0.55;
+            for y in 0..TH {
+                for x in 0..TW {
+                    let ux = (x as f32 - TW as f32 * 0.5) / (TH as f32 * 0.44);
+                    let uy = (y as f32 - TH as f32 * 0.52) / (TH as f32 * 0.44);
+                    let r = ux.hypot(uy);
+                    if r > 0.98 {
+                        continue;
+                    }
+                    let ang = uy.atan2(ux) + rot;
+                    let swirl = (r * 7.5 - ang * 2.0).sin() * 0.5 + 0.5;
+                    let cup = ((1.0 - r).max(0.0)).powf(0.55);
+                    let petal = (0.35 + 0.65 * swirl) * cup * (0.7 + 0.3 * (ang * 5.0 + r * 4.0).cos());
+                    if petal > 0.14 {
+                        let lum = ((petal - 0.14) / 0.86).clamp(0.0, 1.0);
+                        let p = &mut px[y * TW + x];
+                        p[0] = 48.0 + 207.0 * lum;
+                        p[1] = 10.0 + 135.0 * lum * lum;
+                        p[2] = 28.0 + 165.0 * lum.powf(1.3);
+                    }
+                }
+            }
+            px
+        }
+    }
+}
+
+fn upscale(src: &[[f32; 3]], w: i32, h: i32, radius: f32) -> Vec<u32> {
+    let mut out = Vec::with_capacity((w * h) as usize);
+    let rc = RECT { left: 0, top: 0, right: w, bottom: h };
+    let bg = [(BG & 0xff) as f32, ((BG >> 8) & 0xff) as f32, ((BG >> 16) & 0xff) as f32];
+    for y in 0..h {
+        let fy = ((y as f32 + 0.5) * TH as f32 / h as f32 - 0.5).clamp(0.0, (TH - 1) as f32);
+        let (y0, ty) = (fy.floor() as usize, fy.fract());
+        let y1 = (y0 + 1).min(TH - 1);
+        for x in 0..w {
+            let fx = ((x as f32 + 0.5) * TW as f32 / w as f32 - 0.5).clamp(0.0, (TW - 1) as f32);
+            let (x0, tx) = (fx.floor() as usize, fx.fract());
+            let x1 = (x0 + 1).min(TW - 1);
+            let cov = (0.5 - rounded_sdf(x as f32 + 0.5, y as f32 + 0.5, &rc, radius)).clamp(0.0, 1.0);
+            let mut p = [0u32; 3];
+            for k in 0..3 {
+                let top = src[y0 * TW + x0][k] * (1.0 - tx) + src[y0 * TW + x1][k] * tx;
+                let bot = src[y1 * TW + x0][k] * (1.0 - tx) + src[y1 * TW + x1][k] * tx;
+                let v = top * (1.0 - ty) + bot * ty;
+                p[k] = (bg[k] + (v - bg[k]) * cov).round() as u32;
+            }
+            out.push((p[0] << 16) | (p[1] << 8) | p[2]);
+        }
+    }
+    out
+}
+
+fn intersect(a: &RECT, b: &RECT) -> Option<RECT> {
+    let r = RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    (r.left < r.right && r.top < r.bottom).then_some(r)
+}
+
+fn contains(rc: &RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+fn rounded_sdf(x: f32, y: f32, rc: &RECT, r: f32) -> f32 {
+    let (cx, cy) = ((rc.left + rc.right) as f32 * 0.5, (rc.top + rc.bottom) as f32 * 0.5);
+    let (hw, hh) = ((rc.right - rc.left) as f32 * 0.5, (rc.bottom - rc.top) as f32 * 0.5);
+    let r = r.min(hw).min(hh);
+    let qx = (x - cx).abs() - (hw - r);
+    let qy = (y - cy).abs() - (hh - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn seg_dist(x: f32, y: f32, a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((x - a.0) * dx + (y - a.1) * dy) / (dx * dx + dy * dy).max(1e-6)).clamp(0.0, 1.0);
+    (x - a.0 - dx * t).hypot(y - a.1 - dy * t)
+}
+
+unsafe fn text(dc: HDC, rc: RECT, s: &str, color: u32, font: HFONT, flags: u32) {
+    SelectObject(dc, font);
+    SetTextColor(dc, color);
+    let mut r = rc;
+    let mut w = tray::to_wide(s);
+    DrawTextW(dc, w.as_mut_ptr(), (w.len() - 1) as i32, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+}
+
+unsafe fn text_width(dc: HDC, s: &str, font: HFONT) -> i32 {
+    SelectObject(dc, font);
+    let w = tray::to_wide(s);
+    let mut sz: SIZE = zeroed();
+    GetTextExtentPoint32W(dc, w.as_ptr(), (w.len() - 1) as i32, &mut sz);
+    sz.cx
+}
+
+pub(crate) const UI_MONO_FACES: [&str; 2] = ["Cascadia Mono", "Consolas"];
+
+pub(crate) fn make_font(faces: &[&str], px: i32, weight: i32) -> HFONT {
+    unsafe {
+        let screen = GetDC(0);
+        for (i, face) in faces.iter().enumerate() {
+            let w = tray::to_wide(face);
+            let f = CreateFontW(
+                -px, 0, 0, 0, weight, 0, 0, 0,
+                DEFAULT_CHARSET as u32, 0, CLIP_DEFAULT_PRECIS as u32, CLEARTYPE_QUALITY as u32, 0,
+                w.as_ptr(),
+            );
+            let old = SelectObject(screen, f);
+            let mut got = [0u16; 64];
+            let n = GetTextFaceW(screen, got.len() as i32, got.as_mut_ptr()).max(1) as usize - 1;
+            SelectObject(screen, old);
+            if i + 1 == faces.len() || String::from_utf16_lossy(&got[..n]).eq_ignore_ascii_case(face) {
+                ReleaseDC(0, screen);
+                return f;
+            }
+            DeleteObject(f);
+        }
+        ReleaseDC(0, screen);
+        0
+    }
+}
+
+impl ControlPanel {
+    pub fn new() -> Self {
+        Self {
+            hit_rects: Vec::new(),
+            selected_monitor_tab: 0,
+            tab: 0,
+            drag_bar_bottom: 56,
+            caret_on: true,
+            s: 1.0,
+            hover_key: None,
+            hover_a: 0.0,
+            prev_key: None,
+            prev_a: 0.0,
+            hover_preset: false,
+            tab_anim: 0.0,
+            anims: HashMap::new(),
+            scroll: [0.0; 2],
+            scroll_anim: [0.0; 2],
+            max_scroll: [0.0; 2],
+            last_tick: None,
+            live_t: THUMB_T,
+            reset_armed: None,
+            picker: None,
+            thumbs: Vec::new(),
+            thumb_size: (0, 0),
+            fonts: None,
+            mem_dc: 0,
+            mem_bmp: 0,
+            old_bmp: 0,
+            bits: null_mut(),
+            clip: RECT { left: 0, top: 0, right: 0, bottom: 0 },
+            buf_w: 0,
+            buf_h: 0,
+        }
+    }
+
+    fn px(&self, v: i32) -> i32 {
+        ((v as f32) * self.s).round() as i32
+    }
+
+    fn pxf(&self, v: f32) -> f32 {
+        v * self.s
+    }
+
+    pub fn hit_test(&self, x: i32, y: i32) -> Option<usize> {
+        self.hit_rects.iter().position(|h| contains(&h.rect, x, y))
+    }
+
+    pub fn command_at(&self, idx: usize) -> Option<PanelCommand> {
+        self.hit_rects.get(idx).map(|h| h.cmd.clone())
+    }
+
+    pub fn set_hover_at(&mut self, x: i32, y: i32) -> bool {
+        let next = self.hit_test(x, y).map(|i| self.hit_rects[i].key);
+        if next == self.hover_key {
+            return false;
+        }
+        self.prev_key = self.hover_key;
+        self.prev_a = self.hover_a;
+        self.hover_key = next;
+        self.hover_a = 0.0;
+        self.live_t = THUMB_T;
+        true
+    }
+
+    pub fn select_tab(&mut self, tab: usize) {
+        self.tab = tab.min(1);
+        self.hover_key = None;
+        self.prev_key = None;
+    }
+
+    pub fn scroll_by(&mut self, delta: f32) {
+        let t = self.tab;
+        self.scroll[t] = (self.scroll[t] + delta).clamp(0.0, self.max_scroll[t]);
+    }
+
+    pub fn clear_thumbs(&mut self) {
+
+        self.thumbs.clear();
+    }
+
+    pub fn clear_thumb(&mut self, i: usize) {
+        if let Some(t) = self.thumbs.get_mut(FEATURED_BATS.len() + i) {
+            *t = None;
+        }
+    }
+
+    pub fn toggle_picker(&mut self, target: u8) {
+        if self.picker.as_ref().is_some_and(|p| p.target == target) {
+            self.picker = None;
+        } else {
+            let zero = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            self.picker = Some(Picker { target, preset: usize::MAX, hsv: (0.0, 0.0, 1.0), sv_rc: zero, hue_rc: zero, drag: None, synced: false });
+        }
+    }
+
+    pub fn resync_picker(&mut self) {
+        if let Some(p) = self.picker.as_mut() {
+            p.synced = false;
+        }
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.picker.as_ref().is_some_and(|p| p.drag.is_some())
+    }
+
+    fn picker_color(&mut self, x: i32, y: i32) -> Option<PanelCommand> {
+        let p = self.picker.as_mut()?;
+        match p.drag? {
+            0 => {
+                let r = p.sv_rc;
+                p.hsv.1 = ((x - r.left) as f32 / (r.right - r.left).max(1) as f32).clamp(0.0, 1.0);
+                p.hsv.2 = 1.0 - ((y - r.top) as f32 / (r.bottom - r.top).max(1) as f32).clamp(0.0, 1.0);
+            }
+            _ => {
+                let r = p.hue_rc;
+                p.hsv.0 = ((x - r.left) as f32 / (r.right - r.left).max(1) as f32).clamp(0.0, 0.999);
+            }
+        }
+        let c = presets::pack(hsv_to_rgb(p.hsv.0, p.hsv.1, p.hsv.2));
+        Some(match p.target {
+            PICKER_BG => PanelCommand::SetBg(Some(c)),
+            PICKER_DESK => PanelCommand::SetDesk(Some(c)),
+            PICKER_LYRIC => PanelCommand::SetLyricGlowColor(Some(c)),
+            _ => PanelCommand::SetInk(p.preset, Some(c)),
+        })
+    }
+
+    pub fn pointer_down(&mut self, x: i32, y: i32) -> Option<PanelCommand> {
+        let p = self.picker.as_mut()?;
+        if p.target == PICKER_INK && p.preset == usize::MAX {
+            return None;
+        }
+        p.drag = if contains(&p.sv_rc, x, y) {
+            Some(0)
+        } else if contains(&p.hue_rc, x, y) {
+            Some(1)
+        } else {
+            return None;
+        };
+        self.picker_color(x, y)
+    }
+
+    pub fn pointer_move(&mut self, x: i32, y: i32) -> Option<PanelCommand> {
+        self.picker_color(x, y)
+    }
+
+    pub fn pointer_up(&mut self) -> bool {
+        self.picker.as_mut().and_then(|p| p.drag.take()).is_some()
+    }
+
+    pub fn confirm_reset(&mut self) -> bool {
+        if self.reset_armed.is_some_and(|t| t.elapsed().as_secs_f32() < 3.0) {
+            self.reset_armed = None;
+            true
+        } else {
+            self.reset_armed = Some(Instant::now());
+            false
+        }
+    }
+
+    pub fn tick(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = self.last_tick.map_or(1.0 / 144.0, |p| now.duration_since(p).as_secs_f32().min(0.05));
+        self.last_tick = Some(now);
+        let mut busy = false;
+        busy |= ease(&mut self.hover_a, if self.hover_key.is_some() { 1.0 } else { 0.0 }, dt);
+        busy |= ease(&mut self.prev_a, 0.0, dt);
+        busy |= ease(&mut self.tab_anim, self.tab as f32, dt);
+        for t in 0..2 {
+            busy |= ease(&mut self.scroll_anim[t], self.scroll[t], dt);
+        }
+        for (cur, target) in self.anims.values_mut() {
+            busy |= ease(cur, *target, dt);
+        }
+        if self.hover_preset {
+            self.live_t += dt;
+            busy = true;
+        }
+        if let Some(t) = self.reset_armed {
+            busy = true;
+            if t.elapsed().as_secs_f32() >= 3.0 {
+                self.reset_armed = None;
+            }
+        }
+        if !busy {
+            self.last_tick = None;
+        }
+        busy
+    }
+
+    fn hover_amount(&self, key: u64) -> f32 {
+        if self.hover_key == Some(key) {
+            self.hover_a
+        } else if self.prev_key == Some(key) {
+            self.prev_a
+        } else {
+            0.0
+        }
+    }
+
+    fn anim(&mut self, key: u64, target: f32) -> f32 {
+        let e = self.anims.entry(key).or_insert((target, target));
+        e.1 = target;
+        e.0
+    }
+
+    fn hit(&mut self, rect: RECT, key: u64, cmd: PanelCommand) {
+        if let Some(r) = intersect(&rect, &self.clip) {
+            self.hit_rects.push(HitRect { rect: r, key, cmd });
+        }
+    }
+
+    fn shade(&mut self, bbox: RECT, color: u32, sdf: impl Fn(f32, f32) -> f32) {
+        let Some(r) = intersect(&bbox, &self.clip) else {
+            return;
+        };
+        unsafe { GdiFlush() };
+        let (cr, cg, cb) = ((color & 0xff) as f32, ((color >> 8) & 0xff) as f32, ((color >> 16) & 0xff) as f32);
+        let w = self.buf_w;
+        for y in r.top..r.bottom {
+            for x in r.left..r.right {
+                let cov = (0.5 - sdf(x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let p = unsafe { &mut *self.bits.add((y * w + x) as usize) };
+                if cov >= 1.0 {
+                    *p = ((cr as u32) << 16) | ((cg as u32) << 8) | cb as u32;
+                    continue;
+                }
+                let (dr, dg, db) = (((*p >> 16) & 0xff) as f32, ((*p >> 8) & 0xff) as f32, (*p & 0xff) as f32);
+                let mixc = |d: f32, c: f32| (d + (c - d) * cov).round() as u32;
+                *p = (mixc(dr, cr) << 16) | (mixc(dg, cg) << 8) | mixc(db, cb);
+            }
+        }
+    }
+
+    fn fill_rect(&mut self, rc: RECT, color: u32) {
+        let Some(r) = intersect(&rc, &self.clip) else {
+            return;
+        };
+        unsafe { GdiFlush() };
+        let v = ((color & 0xff) << 16) | (color & 0xff00) | ((color >> 16) & 0xff);
+        for y in r.top..r.bottom {
+            let row = unsafe { std::slice::from_raw_parts_mut(self.bits.add((y * self.buf_w + r.left) as usize), (r.right - r.left) as usize) };
+            row.fill(v);
+        }
+    }
+
+    fn blit(&mut self, x0: i32, y0: i32, w: i32, h: i32, px: &[u32]) {
+        let rc = RECT { left: x0, top: y0, right: x0 + w, bottom: y0 + h };
+        let Some(r) = intersect(&rc, &self.clip) else {
+            return;
+        };
+        unsafe { GdiFlush() };
+        for y in r.top..r.bottom {
+            let src = &px[((y - y0) * w + (r.left - x0)) as usize..][..(r.right - r.left) as usize];
+            let dst = unsafe { std::slice::from_raw_parts_mut(self.bits.add((y * self.buf_w + r.left) as usize), src.len()) };
+            dst.copy_from_slice(src);
+        }
+    }
+
+    fn round(&mut self, rc: RECT, r: f32, color: u32) {
+        self.shade(rc, color, |x, y| rounded_sdf(x, y, &rc, r));
+    }
+
+    fn round_stroke(&mut self, rc: RECT, r: f32, width: f32, color: u32) {
+        let bb = RECT { left: rc.left - 1, top: rc.top - 1, right: rc.right + 1, bottom: rc.bottom + 1 };
+        self.shade(bb, color, |x, y| (rounded_sdf(x, y, &rc, r) + width * 0.5).abs() - width * 0.5);
+    }
+
+    fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: u32) {
+        let pad = width as i32 + 2;
+        let bb = RECT {
+            left: a.0.min(b.0) as i32 - pad,
+            top: a.1.min(b.1) as i32 - pad,
+            right: a.0.max(b.0) as i32 + pad,
+            bottom: a.1.max(b.1) as i32 + pad,
+        };
+        self.shade(bb, color, |x, y| seg_dist(x, y, a, b) - width * 0.5);
+    }
+
+    fn mask_outside(&mut self, rc: RECT, r: f32, bg: u32) {
+        self.shade(rc, bg, |x, y| -rounded_sdf(x, y, &rc, r));
+    }
+
+    unsafe fn set_clip(&mut self, dc: HDC, rc: RECT) {
+        self.clip = rc;
+        SelectClipRgn(dc, 0);
+        IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
+    }
+
+    pub fn release_buf(&mut self) {
+        unsafe {
+            if self.mem_dc != 0 {
+                if self.old_bmp != 0 {
+                    SelectObject(self.mem_dc, self.old_bmp);
+                    self.old_bmp = 0;
+                }
+                if self.mem_bmp != 0 {
+                    DeleteObject(self.mem_bmp);
+                    self.mem_bmp = 0;
+                }
+                DeleteDC(self.mem_dc);
+                self.mem_dc = 0;
+            }
+            self.bits = null_mut();
+            self.buf_w = 0;
+            self.buf_h = 0;
+        }
+    }
+
+    fn release_fonts(&mut self) {
+        if let Some(f) = self.fonts.take() {
+            unsafe {
+                for h in [f.title, f.tab, f.body, f.small] {
+                    DeleteObject(h);
+                }
+            }
+        }
+    }
+
+    unsafe fn text_button(&mut self, dc: HDC, rc: RECT, label: &str, font: HFONT, hot: u32, cmd: PanelCommand, flags: u32) {
+        let key = key_of("tb", label);
+        let a = self.hover_amount(key);
+        text(dc, rc, label, lerp_rgb(MUTED, hot, a), font, flags);
+        self.hit(rc, key, cmd);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn stepper(
+        &mut self,
+        dc: HDC,
+        ctrl: RECT,
+        group: &str,
+        value: &str,
+        on_minus: PanelCommand,
+        on_plus: PanelCommand,
+        f_body: HFONT,
+        f_small: HFONT,
+    ) {
+        let b = self.px(30);
+        let val_w = self.px(108);
+        let right = ctrl.right;
+        let plus = RECT { left: right - b, top: ctrl.top, right, bottom: ctrl.bottom };
+        let val = RECT { left: plus.left - val_w, right: plus.left, ..plus };
+        let minus = RECT { left: val.left - b, right: val.left, ..plus };
+        text(dc, val, value, TEXT, f_small, DT_CENTER);
+        let k_m = key_of(group, "minus");
+        let a_m = self.hover_amount(k_m);
+        text(dc, minus, "−", lerp_rgb(MUTED, TEXT, a_m), f_body, DT_CENTER);
+        self.hit(minus, k_m, on_minus);
+        let k_p = key_of(group, "plus");
+        let a_p = self.hover_amount(k_p);
+        text(dc, plus, "+", lerp_rgb(MUTED, TEXT, a_p), f_body, DT_CENTER);
+        self.hit(plus, k_p, on_plus);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn segmented<T: Copy + PartialEq>(
+        &mut self,
+        dc: HDC,
+        rc: RECT,
+        group: &str,
+        items: &[(&str, T)],
+        current: T,
+        font: HFONT,
+        cmd: impl Fn(T) -> PanelCommand,
+    ) {
+        let r = self.pxf(9.0);
+        self.round(rc, r, HAIR);
+        self.round(RECT { left: rc.left + 1, top: rc.top + 1, right: rc.right - 1, bottom: rc.bottom - 1 }, r - 1.0, SURFACE);
+        let inset = self.px(3);
+        let n = items.len() as i32;
+        let seg_w = (rc.right - rc.left - inset * 2) / n;
+        let idx = items.iter().position(|(_, v)| *v == current).unwrap_or(0);
+        let pos = self.anim(key_of("seg", group), idx as f32);
+        let ix = rc.left + inset + (pos * seg_w as f32).round() as i32;
+        self.round(RECT { left: ix, top: rc.top + inset, right: ix + seg_w, bottom: rc.bottom - inset }, r - 2.0, SEG_ON);
+        for (i, (lbl, v)) in items.iter().enumerate() {
+            let sx = rc.left + inset + i as i32 * seg_w;
+            let cell = RECT { left: sx, top: rc.top, right: sx + seg_w, bottom: rc.bottom };
+            let key = key_of(group, lbl);
+            let on = 1.0 - (pos - i as f32).abs().min(1.0);
+            let col = lerp_rgb(lerp_rgb(MUTED, SOFT, self.hover_amount(key)), TEXT, on);
+            text(dc, cell, lbl, col, font, DT_CENTER);
+            self.hit(cell, key, cmd(*v));
+        }
+    }
+
+    fn switch(&mut self, row: RECT, right: i32, label: &str, on: bool, cmd: PanelCommand) {
+        let (w, h) = (self.px(36), self.px(20));
+        let cy = (row.top + row.bottom) / 2;
+        let rc = RECT { left: right - w, top: cy - h / 2, right, bottom: cy - h / 2 + h };
+        let key = key_of("sw", label);
+        let pos = self.anim(key, if on { 1.0 } else { 0.0 });
+        let a = self.hover_amount(key);
+        let track = lerp_rgb(lerp_rgb(HAIR, rgb(54, 57, 65), a), TEXT, pos);
+        self.round(rc, h as f32 * 0.5, track);
+        let d = h - self.px(6);
+        let kx = rc.left + self.px(3) + (pos * (w - d - self.px(6)) as f32).round() as i32;
+        let knob = RECT { left: kx, top: rc.top + self.px(3), right: kx + d, bottom: rc.top + self.px(3) + d };
+        self.round(knob, d as f32 * 0.5, lerp_rgb(SOFT, BG, pos));
+        self.hit(row, key, cmd);
+    }
+
+    fn color_chip(&mut self, row: RECT, right: i32, label: &str, color: u32, open: bool, cmd: PanelCommand) {
+        let d = self.px(22);
+        let cy = (row.top + row.bottom) / 2;
+        let rc = RECT { left: right - d, top: cy - d / 2, right, bottom: cy - d / 2 + d };
+        let key = key_of("chip", label);
+        let a = self.hover_amount(key).max(if open { 1.0 } else { 0.0 });
+        self.round(rc, d as f32 * 0.5, packed_to_colorref(color));
+        self.round_stroke(rc, d as f32 * 0.5, 1.0, rgb(60, 63, 72));
+        let o = self.px(4);
+        let ring = RECT { left: rc.left - o, top: rc.top - o, right: rc.right + o, bottom: rc.bottom + o };
+        if a > 0.01 {
+            self.round_stroke(ring, (d + 2 * o) as f32 * 0.5, self.pxf(1.5), lerp_rgb(BG, TEXT, a));
+        }
+        self.hit(row, key, cmd);
+    }
+
+    unsafe fn paint_picker(&mut self, dc: HDC, area: RECT, current: u32, default: u32, preset: usize, f_small: HFONT, lang: Lang) {
+        let pad = self.px(10);
+        let p = self.picker.as_mut().unwrap();
+        if !p.synced || p.preset != preset {
+            p.hsv = rgb_to_hsv(presets::unpack(current));
+            p.preset = preset;
+            p.synced = true;
+        }
+        let hsv = p.hsv;
+        let target = p.target;
+        let sv = RECT { left: area.left, top: area.top + pad, right: area.right, bottom: area.top + pad + self.px(96) };
+        let hue = RECT { left: area.left, top: sv.bottom + self.px(12), right: area.right, bottom: sv.bottom + self.px(24) };
+        let p = self.picker.as_mut().unwrap();
+        p.sv_rc = sv;
+        p.hue_rc = hue;
+
+        let (sw, sh) = (sv.right - sv.left, sv.bottom - sv.top);
+        let mut px = Vec::with_capacity((sw * sh) as usize);
+        for y in 0..sh {
+            let v = 1.0 - y as f32 / (sh - 1).max(1) as f32;
+            for x in 0..sw {
+                let (r, g, b) = hsv_to_rgb(hsv.0, x as f32 / (sw - 1).max(1) as f32, v);
+                px.push(((r as u32) << 16) | ((g as u32) << 8) | b as u32);
+            }
+        }
+        self.blit(sv.left, sv.top, sw, sh, &px);
+        self.mask_outside(sv, self.pxf(8.0), BG);
+        let (hw, hh) = (hue.right - hue.left, hue.bottom - hue.top);
+        let row: Vec<u32> = (0..hw)
+            .map(|x| {
+                let (r, g, b) = hsv_to_rgb(x as f32 / hw as f32, 1.0, 1.0);
+                ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+            })
+            .collect();
+        let hue_px: Vec<u32> = (0..hh).flat_map(|_| row.iter().copied()).collect();
+        self.blit(hue.left, hue.top, hw, hh, &hue_px);
+        self.mask_outside(hue, hh as f32 * 0.5, BG);
+
+        let mx = sv.left as f32 + hsv.1 * sw as f32;
+        let my = sv.top as f32 + (1.0 - hsv.2) * sh as f32;
+        let k = self.px(7);
+        let ring = RECT { left: mx as i32 - k, top: my as i32 - k, right: mx as i32 + k, bottom: my as i32 + k };
+        self.round_stroke(ring, k as f32, self.pxf(2.5), rgb(10, 10, 12));
+        self.round_stroke(ring, k as f32, self.pxf(1.5), rgb(255, 255, 255));
+        let hx = hue.left + (hsv.0 * hw as f32) as i32;
+        let hk = RECT { left: hx - self.px(4), top: hue.top - self.px(3), right: hx + self.px(4), bottom: hue.bottom + self.px(3) };
+        self.round_stroke(hk, self.pxf(4.0), self.pxf(2.5), rgb(10, 10, 12));
+        self.round_stroke(hk, self.pxf(4.0), self.pxf(1.5), rgb(255, 255, 255));
+
+        let foot = RECT { left: area.left, top: hue.bottom + self.px(8), right: area.right, bottom: hue.bottom + self.px(36) };
+        let (r, g, b) = presets::unpack(current);
+        text(dc, foot, &format!("#{:02x}{:02x}{:02x}", r, g, b), MUTED, f_small, DT_LEFT);
+        let lbl = match lang {
+            Lang::Ru => "по умолчанию",
+            Lang::En => "default",
+        };
+        let bw = text_width(dc, lbl, f_small);
+        let reset = match target {
+            PICKER_BG => PanelCommand::SetBg(None),
+            PICKER_DESK => PanelCommand::SetDesk(None),
+            PICKER_LYRIC => PanelCommand::SetLyricGlowColor(None),
+            _ => PanelCommand::SetInk(preset, None),
+        };
+        let dim = current == default;
+        let brc = RECT { left: foot.right - bw, ..foot };
+        if dim {
+            text(dc, brc, lbl, rgb(70, 72, 80), f_small, DT_RIGHT);
+        } else {
+            self.text_button(dc, brc, lbl, f_small, TEXT, reset, DT_RIGHT);
+        }
+    }
+
+    pub fn paint(&mut self, hwnd: HWND, hdc_target: HDC, dpi: u32, v: &PanelView) {
+        unsafe {
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            let w = (client.right - client.left).max(1);
+            let h = (client.bottom - client.top).max(1);
+
+            if self.mem_dc == 0 || self.buf_w != w || self.buf_h != h {
+                self.release_buf();
+                let ref_dc = GetDC(hwnd);
+                let dc = CreateCompatibleDC(ref_dc);
+                ReleaseDC(hwnd, ref_dc);
+                let mut bmi: BITMAPINFO = zeroed();
+                bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+                bmi.bmiHeader.biWidth = w;
+                bmi.bmiHeader.biHeight = -h;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                let mut bits: *mut std::ffi::c_void = null_mut();
+                let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+                if dc == 0 || bmp == 0 || bits.is_null() {
+                    if bmp != 0 {
+                        DeleteObject(bmp);
+                    }
+                    if dc != 0 {
+                        DeleteDC(dc);
+                    }
+                    return;
+                }
+                self.old_bmp = SelectObject(dc, bmp);
+                self.mem_dc = dc;
+                self.mem_bmp = bmp;
+                self.bits = bits.cast();
+                self.buf_w = w;
+                self.buf_h = h;
+            }
+
+            self.s = (dpi.max(96) as f32) / 96.0;
+            if self.fonts.as_ref().map(|f| f.dpi) != Some(dpi) {
+                self.release_fonts();
+                self.fonts = Some(Fonts {
+                    dpi,
+                    title: make_font(&["Cascadia Mono SemiBold", "Cascadia Mono", "Consolas"], self.px(15), 600),
+                    tab: make_font(&UI_MONO_FACES, self.px(13), 400),
+                    body: make_font(&UI_MONO_FACES, self.px(13), 400),
+                    small: make_font(&UI_MONO_FACES, self.px(12), 400),
+                });
+            }
+            let f = self.fonts.as_ref().map(|f| (f.title, f.tab, f.body, f.small)).unwrap();
+            let (f_title, f_tab, f_body, f_small) = f;
+
+            let dc = self.mem_dc;
+            self.hit_rects.clear();
+            self.set_clip(dc, client);
+            SetBkMode(dc, TRANSPARENT as i32);
+            self.fill_rect(client, BG);
+
+            let pad = self.px(24);
+            let hdr_h = self.px(56);
+            self.drag_bar_bottom = hdr_h;
+
+            let dual = v.monitor_count >= 2 && v.second_mode != SecondMonitorMode::Off;
+            if !dual {
+                self.selected_monitor_tab = 0;
+            }
+            let cw = w - pad * 2;
+            let view = RECT { left: 0, top: hdr_h, right: w, bottom: h };
+            self.set_clip(dc, view);
+            if self.tab == 0 {
+                self.paint_library(dc, v, pad, hdr_h, cw, view, f_body, f_small, dual);
+            } else {
+                self.paint_settings(dc, v, pad, hdr_h, cw, view, f_body, f_small, dual);
+            }
+            self.set_clip(dc, client);
+
+            self.fill_rect(RECT { left: 0, top: 0, right: w, bottom: hdr_h }, BG);
+            text(dc, RECT { left: pad, top: 0, right: pad + self.px(120), bottom: hdr_h }, "ttywall", TEXT, f_title, DT_LEFT);
+            let caret_x = pad + text_width(dc, "ttywall", f_title) + self.px(3);
+            let cy = hdr_h / 2;
+            if self.caret_on {
+                self.fill_rect(RECT { left: caret_x, top: cy - self.px(7), right: caret_x + self.px(7), bottom: cy + self.px(8) }, TEXT);
+            }
+
+            let tabs = match v.lang {
+                Lang::Ru => ["обои", "настройки"],
+                Lang::En => ["wallpapers", "settings"],
+            };
+            let mut tx = caret_x + self.px(36);
+            let mut spans = [(0, 0); 2];
+            for (i, lbl) in tabs.iter().enumerate() {
+                let tw = text_width(dc, lbl, f_tab);
+                spans[i] = (tx, tw);
+                let rc = RECT { left: tx - self.px(6), top: 0, right: tx + tw + self.px(6), bottom: hdr_h };
+                let key = key_of("tabs", if i == 0 { "wallpapers" } else { "settings" });
+                let on = 1.0 - (self.tab_anim - i as f32).abs().min(1.0);
+                let col = lerp_rgb(lerp_rgb(MUTED, SOFT, self.hover_amount(key)), TEXT, on);
+                text(dc, rc, lbl, col, f_tab, DT_CENTER);
+                self.hit(rc, key, PanelCommand::SelectTab(i));
+                tx += tw + self.px(24);
+            }
+            self.fill_rect(RECT { left: 0, top: hdr_h - 1, right: w, bottom: hdr_h }, HAIR);
+            let k = self.tab_anim.clamp(0.0, 1.0);
+            let ux = spans[0].0 as f32 + (spans[1].0 - spans[0].0) as f32 * k;
+            let uw = spans[0].1 as f32 + (spans[1].1 - spans[0].1) as f32 * k;
+            self.fill_rect(RECT { left: ux.round() as i32, top: hdr_h - self.px(2), right: (ux + uw).round() as i32, bottom: hdr_h }, TEXT);
+
+            let b = self.px(32);
+            let close_rc = RECT { left: w - pad - b + self.px(6), top: cy - b / 2, right: w - pad + self.px(6), bottom: cy - b / 2 + b };
+            let pause_rc = RECT { left: close_rc.left - self.px(4) - b, right: close_rc.left - self.px(4), ..close_rc };
+            let lang_lbl = match v.lang {
+                Lang::Ru => "RU",
+                Lang::En => "EN",
+            };
+            let lang_w = text_width(dc, lang_lbl, f_tab) + self.px(14);
+            let lang_rc = RECT { left: pause_rc.left - self.px(4) - lang_w, right: pause_rc.left - self.px(4), ..close_rc };
+            {
+                let key = key_of("hdr", "lang");
+                let a = self.hover_amount(key);
+                self.round(lang_rc, self.pxf(8.0), lerp_rgb(BG, HOVER_BG, a));
+                let col = lerp_rgb(MUTED, TEXT, a);
+                text(dc, lang_rc, lang_lbl, col, f_tab, DT_CENTER);
+                self.hit(lang_rc, key, PanelCommand::ToggleLang);
+            }
+            for (rc, name) in [(pause_rc, "pause"), (close_rc, "close")] {
+                let key = key_of("hdr", name);
+                let a = self.hover_amount(key);
+                self.round(rc, self.pxf(8.0), lerp_rgb(BG, HOVER_BG, a));
+                let col = lerp_rgb(MUTED, TEXT, a);
+                let (cx, cyf) = ((rc.left + rc.right) as f32 * 0.5, (rc.top + rc.bottom) as f32 * 0.5);
+                if name == "close" {
+                    let k = self.pxf(5.0);
+                    self.line((cx - k, cyf - k), (cx + k, cyf + k), self.pxf(1.6), col);
+                    self.line((cx - k, cyf + k), (cx + k, cyf - k), self.pxf(1.6), col);
+                    self.hit(rc, key, PanelCommand::MinimizeToTaskbar);
+                } else {
+                    if v.paused {
+                        let (s, ox) = (self.pxf(6.0), self.pxf(1.5));
+                        let p = [(cx - s * 0.75 + ox, cyf - s), (cx + s * 0.85 + ox, cyf), (cx - s * 0.75 + ox, cyf + s)];
+                        self.shade(rc, col, |x, y| {
+                            let mut d = f32::MIN;
+                            for i in 0..3 {
+                                let (a0, a1) = (p[i], p[(i + 1) % 3]);
+                                let (ex, ey) = (a1.0 - a0.0, a1.1 - a0.1);
+                                d = d.max(((x - a0.0) * ey - (y - a0.1) * ex) / ex.hypot(ey));
+                            }
+                            d
+                        });
+                    } else {
+                        let (bw, bh, g) = (self.pxf(3.0), self.pxf(11.0), self.pxf(2.5));
+                        for sx in [-1.0f32, 1.0] {
+                            let bx = cx + sx * (g * 0.5 + bw * 0.5);
+                            let bar = RECT {
+                                left: (bx - bw * 0.5).round() as i32,
+                                top: (cyf - bh * 0.5).round() as i32,
+                                right: (bx + bw * 0.5).round() as i32,
+                                bottom: (cyf + bh * 0.5).round() as i32,
+                            };
+                            self.round(bar, self.pxf(1.0), col);
+                        }
+                    }
+                    self.hit(rc, key, PanelCommand::TogglePause);
+                }
+            }
+
+            GdiFlush();
+            BitBlt(hdc_target, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+        }
+    }
+
+    fn paint_scrollbar(
+&mut self, view: RECT, content_h: i32, right: i32) {
+        let t = self.tab;
+        let view_h = view.bottom - view.top;
+        self.max_scroll[t] = (content_h - view_h).max(0) as f32;
+        self.scroll[t] = self.scroll[t].min(self.max_scroll[t]);
+        if self.max_scroll[t] <= 0.0 {
+            return;
+        }
+        let track = (view_h - self.px(16)) as f32;
+        let bar = (track * view_h as f32 / content_h as f32).max(self.px(28) as f32);
+        let by = view.top as f32 + self.px(8) as f32 + (track - bar) * (self.scroll_anim[t] / self.max_scroll[t]).clamp(0.0, 1.0);
+        self.round(RECT { left: right, top: by as i32, right: right + self.px(3), bottom: (by + bar) as i32 }, self.pxf(1.5), HAIR);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn paint_library(&mut self, dc: HDC, v: &PanelView, x0: i32, hdr_h: i32, cw: i32, view: RECT, f_body: HFONT, f_small: HFONT, dual: bool) {
+        let off = self.scroll_anim[0].round() as i32;
+        let top = hdr_h + self.px(14);
+        let mut y = top - off;
+        let en = v.lang == Lang::En;
+        let bar_h = self.px(32);
+        if dual && v.second_mode == SecondMonitorMode::Independent {
+            let rc = RECT { left: x0, top: y, right: x0 + self.px(260), bottom: y + bar_h };
+            let cur = self.selected_monitor_tab;
+            let mon_items = if en {
+                [("monitor 1", 0usize), ("monitor 2", 1usize)]
+            } else {
+                [("монитор 1", 0usize), ("монитор 2", 1usize)]
+            };
+            self.segmented(dc, rc, "montab", &mon_items, cur, f_small, PanelCommand::SelectMonitorTab);
+        }
+        let (btn_add, btn_folder) = if en {
+            ("+ add (bat)", "folder")
+        } else {
+            ("+ добавить (bat)", "папка")
+        };
+        let head = RECT { left: x0, top: y, right: x0 + cw, bottom: y + bar_h };
+        let add_w = text_width(dc, btn_add, f_small);
+        let fold_w = text_width(dc, btn_folder, f_small);
+        let add = RECT { left: head.right - add_w, ..head };
+        let fold = RECT { left: add.left - self.px(20) - fold_w, right: add.left - self.px(20), ..head };
+        self.text_button(dc, add, btn_add, f_small, TEXT, PanelCommand::ImportBat, DT_RIGHT);
+        self.text_button(dc, fold, btn_folder, f_small, TEXT, PanelCommand::OpenFolder, DT_RIGHT);
+        y += bar_h + self.px(14);
+        let edit_m1 = dual && self.selected_monitor_tab == 1;
+        let active = if edit_m1 { v.active1 } else { v.active0 };
+        let is_active = |p: &Path| {
+            active.is_some_and(|cur| {
+                cur == p
+                    || cur.file_name().map(|n| n.to_string_lossy().to_lowercase())
+                        == p.file_name().map(|n| n.to_string_lossy().to_lowercase())
+            })
+        };
+
+        let total_cards = FEATURED_BATS.len() + PRESETS.len();
+        let cols = 3;
+        let gx = self.px(16);
+        let gy = self.px(18);
+        let tw = (cw - gx * (cols - 1)) / cols;
+        let th = tw * 9 / 16;
+        let lbl_h = self.px(30);
+        let radius = self.pxf(10.0);
+        if self.thumbs.len() != total_cards || self.thumb_size != (tw, th) {
+            self.thumbs = vec![None; total_cards];
+            self.thumb_size = (tw, th);
+        }
+        let mut hover_preset = false;
+
+        for idx in 0..total_cards {
+            let (c, r) = (idx as i32 % cols, idx as i32 / cols);
+            let tx = x0 + c * (tw + gx);
+            let ty = y + r * (th + lbl_h + gy);
+            let (path, label_text, key) = if idx < FEATURED_BATS.len() {
+                let (file, title_ru, title_en) = FEATURED_BATS[idx];
+                let title = if en { title_en } else { title_ru };
+                (featured_bat_path(v.scripts, file), title.to_string(), key_of("card", file))
+            } else {
+                let pi = idx - FEATURED_BATS.len();
+                (presets::path_for(pi), presets::name(pi, v.lang).to_lowercase(), key_of("card", PRESETS[pi].0))
+            };
+            let a = self.hover_amount(key);
+            let act = is_active(&path);
+            let thumb = RECT { left: tx, top: ty, right: tx + tw, bottom: ty + th };
+            if intersect(&thumb, &self.clip).is_some() {
+                if self.hover_key == Some(key) {
+                    hover_preset = true;
+                    let src = if idx < FEATURED_BATS.len() {
+                        featured_thumb_source(idx, self.live_t, true)
+                    } else {
+                        thumb_source(idx - FEATURED_BATS.len(), self.live_t)
+                    };
+                    let live = upscale(&src, tw, th, radius);
+                    self.blit(tx, ty, tw, th, &live);
+                } else {
+                    if self.thumbs[idx].is_none() {
+                        let src = if idx < FEATURED_BATS.len() {
+                            featured_thumb_source(idx, THUMB_T, false)
+                        } else {
+                            thumb_source(idx - FEATURED_BATS.len(), THUMB_T)
+                        };
+                        self.thumbs[idx] = Some(upscale(&src, tw, th, radius));
+                    }
+                    let px = self.thumbs[idx].take().unwrap();
+                    self.blit(tx, ty, tw, th, &px);
+                    self.thumbs[idx] = Some(px);
+                }
+                let o = self.px(4);
+                let ringr = RECT { left: thumb.left - o, top: thumb.top - o, right: thumb.right + o, bottom: thumb.bottom + o };
+                if act {
+                    self.round_stroke(ringr, radius + o as f32, self.pxf(1.6), TEXT);
+                } else if a > 0.01 {
+                    self.round_stroke(ringr, radius + o as f32, 1.0, lerp_rgb(BG, MUTED, a));
+                }
+            }
+            let lrc = RECT { left: tx + self.px(2), top: thumb.bottom + self.px(4), right: thumb.right, bottom: thumb.bottom + lbl_h };
+            let col = if act { TEXT } else { lerp_rgb(MUTED, TEXT, a) };
+            text(dc, lrc, &label_text, col, f_small, DT_LEFT | DT_END_ELLIPSIS);
+            self.hit(RECT { left: tx, top: ty, right: tx + tw, bottom: lrc.bottom }, key, PanelCommand::SelectScript(path));
+        }
+        let rows = (total_cards as i32 + cols - 1) / cols;
+        y += rows * (th + lbl_h + gy) + self.px(4);
+
+        let row_h = self.px(40);
+        let del_w = self.px(26);
+        for p in v.scripts.iter().filter(|p| !is_featured_bat(p)) {
+            let rc = RECT { left: x0 - self.px(10), top: y, right: x0 + cw + self.px(10), bottom: y + row_h };
+            let key = key_of("script", &p.to_string_lossy());
+            let del_key = key_of("script_del", &p.to_string_lossy());
+            let del_rc = RECT { left: x0 + cw - del_w, top: y, right: x0 + cw + self.px(6), bottom: y + row_h };
+            let row_hit = RECT { left: rc.left, top: rc.top, right: del_rc.left, bottom: rc.bottom };
+            let a = self.hover_amount(key).max(self.hover_amount(del_key));
+            let da = self.hover_amount(del_key);
+            let act = is_active(p);
+            if a > 0.01 {
+                self.round(rc, self.pxf(10.0), lerp_rgb(BG, HOVER_BG, a));
+            }
+            let label = presets::label(p, v.lang);
+            let (name, file) = match label.split_once(" (") {
+                Some((n, f)) => (n.to_lowercase(), f.trim_end_matches(')').to_string()),
+                None => (label.to_lowercase(), String::new()),
+            };
+            if act {
+                let d = self.px(6);
+                let cy = (rc.top + rc.bottom) / 2;
+                self.round(RECT { left: x0, top: cy - d / 2, right: x0 + d, bottom: cy - d / 2 + d }, d as f32 * 0.5, TEXT);
+            }
+            let nx = x0 + self.px(18);
+            let col = if act { TEXT } else { lerp_rgb(SOFT, TEXT, a) };
+            let fname_r = del_rc.left - self.px(6);
+            text(dc, RECT { left: nx, right: fname_r - self.px(130), ..rc }, &name, col, f_body, DT_LEFT | DT_END_ELLIPSIS);
+            text(dc, RECT { left: fname_r - self.px(130), right: fname_r, ..rc }, &file, MUTED, f_small, DT_RIGHT | DT_END_ELLIPSIS);
+            let del_col = lerp_rgb(rgb(82, 85, 95), DANGER, da);
+            text(dc, del_rc, "×", del_col, f_body, DT_CENTER);
+            self.hit(del_rc, del_key, PanelCommand::DeleteScript(p.clone()));
+            self.hit(row_hit, key, PanelCommand::SelectScript(p.clone()));
+            y += row_h;
+        }
+        y += self.px(16);
+        self.hover_preset = hover_preset;
+        self.paint_scrollbar(view, y + off - hdr_h, x0 + cw + self.px(9));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn paint_settings(&mut self, dc: HDC, v: &PanelView, x0: i32, hdr_h: i32, cw: i32, view: RECT, f_body: HFONT, f_small: HFONT, dual: bool) {
+        self.hover_preset = false;
+        let off = self.scroll_anim[1].round() as i32;
+        let row_h = self.px(46);
+        let ctrl_h = self.px(30);
+        let right = x0 + cw;
+        let ctrl_w = (cw - self.px(180)).min(self.px(360));
+        let mut y = hdr_h + self.px(4) - off;
+        let edit_m1 = dual && self.selected_monitor_tab == 1;
+        let (dm, fp, sm, isl, isz, ist, ic, ib, ihide) = if edit_m1 {
+            (v.mode1, v.font1, v.sleep_mode1, v.island1, v.island_size1, v.island_style1, v.island_content1, v.island_bass1, v.island_auto_hide1)
+        } else {
+            (v.mode0, v.font0, v.sleep_mode0, v.island0, v.island_size0, v.island_style0, v.island_content0, v.island_bass0, v.island_auto_hide0)
+        };
+        let active_preset = (if edit_m1 { v.active1 } else { v.active0 }).and_then(presets::index_of);
+        let any_island_lyrics = (v.island0 && matches!(v.island_content0, IslandContent::Lyrics | IslandContent::Combo))
+            || (dual && v.island1 && matches!(v.island_content1, IslandContent::Lyrics | IslandContent::Combo));
+        let show_lyric_opts = v.lyrics_on || any_island_lyrics;
+
+        let en = v.lang == Lang::En;
+        let t = |ru: &'static str, en_s: &'static str| if en { en_s } else { ru };
+        let mut sections: Vec<(&str, Vec<(&'static str, String)>)> = Vec::new();
+
+        let mut sec_screen = Vec::new();
+        if v.monitor_count >= 2 {
+            sec_screen.push(("second_mon", t("второй монитор", "second monitor").into()));
+        }
+        if dual {
+            sec_screen.push(("mon_tab", t("настраивать", "configure").into()));
+        }
+        sec_screen.push(("view", t("вид", "view").into()));
+        sec_screen.push(("quality", t("качество", "quality").into()));
+        sec_screen.push(("fps", t("кадры в секунду", "frame rate").into()));
+        sec_screen.push(("sleep", t("сон под окнами", "sleep under apps").into()));
+        sections.push((t("экран", "screen"), sec_screen));
+
+        let mut sec_wall = Vec::new();
+        sec_wall.push(("anim_speed", t("скорость анимации", "animation speed").into()));
+        sec_wall.push(("audio_react", t("реакция на звук", "audio reactive").into()));
+        sec_wall.push(("auto_rotate", t("автосмена обоев", "auto switch").into()));
+        if active_preset.is_some_and(|i| PRESETS[i].0 == "clock") {
+            sec_wall.push(("clock_sec", t("секунды на часах", "clock seconds").into()));
+            sec_wall.push(("clock_12h", t("формат 12 часов", "12-hour format").into()));
+        }
+        if active_preset.is_some_and(|i| PRESETS[i].0 == "globe") {
+            sec_wall.push(("globe_city", t("город на глобусе", "globe city").into()));
+        }
+        if let Some(i) = active_preset {
+            sec_wall.push(("ink", presets::color_label(i, v.lang)));
+        }
+        sec_wall.push(("bg", t("цвет фона", "background color").into()));
+        if dm == DisplayMode::CmdWindow {
+            sec_wall.push(("desk", t("цвет вокруг окна", "frame color").into()));
+        }
+        sections.push((t("обои и цвета", "wallpaper & colors"), sec_wall));
+
+        let mut sec_lyrics = vec![("lyrics", t("текст песен", "lyrics").into())];
+        if show_lyric_opts {
+            sec_lyrics.push(("glow_str", t("сила глоу", "glow strength").into()));
+            sec_lyrics.push(("glow_col", t("цвет глоу", "glow color").into()));
+            if v.lyrics_offset.is_some() {
+                sec_lyrics.push(("lyrics_off", t("сдвиг текста", "lyrics offset").into()));
+            }
+        }
+        sections.push((t("лирики", "lyrics"), sec_lyrics));
+
+        let mut sec_island = vec![("island_on", t("включить", "enable").into())];
+        if isl {
+            sec_island.push(("island_in", t("внутри айланда", "inside island").into()));
+            if matches!(ic, IslandContent::Lyrics | IslandContent::Combo) {
+                sec_island.push(("island_smart", t("авто-эквалайзер", "smart eq fallback").into()));
+            }
+            sec_island.push(("island_bass", t("движение под басс", "react to bass").into()));
+            sec_island.push(("island_hide", t("скрывать на паузе", "hide on pause").into()));
+            sec_island.push(("island_style", t("вид айланда", "island style").into()));
+            sec_island.push(("island_size", t("размер айланда", "island size").into()));
+        }
+        sections.push((t("динамик айланд", "dynamic island"), sec_island));
+
+        let sec_sys = vec![
+            ("hide_icons", t("скрыть значки", "hide icons").into()),
+            ("clear_tb", t("прозрачный таскбар", "clear taskbar").into()),
+            ("autostart", t("автозапуск", "autostart").into()),
+        ];
+        sections.push((t("система", "system"), sec_sys));
+
+        let sec_h = self.px(24);
+        let sec_gap = self.px(14);
+        let sec_col = lerp_rgb(MUTED, SOFT, 0.22);
+        let picker_target = self.picker.as_ref().map(|p| p.target);
+        let picker_full = self.px(160);
+
+        for (si, (sec_title, rows)) in sections.iter().enumerate() {
+            if si == 0 {
+                y += self.px(6);
+            } else {
+                y += sec_gap;
+            }
+            let hrc = RECT { left: x0, top: y, right, bottom: y + sec_h };
+            text(dc, hrc, sec_title, sec_col, f_small, DT_LEFT);
+            let tw = text_width(dc, sec_title, f_small);
+            let lx = x0 + tw + self.px(10);
+            if lx < right {
+                let ly = y + sec_h / 2;
+                self.fill_rect(RECT { left: lx, top: ly, right, bottom: ly + 1 }, HAIR);
+            }
+            y += sec_h;
+
+            let last = rows.len() - 1;
+            for (ri, (id, label)) in rows.iter().enumerate() {
+                let id = *id;
+                let row = RECT { left: x0, top: y, right, bottom: y + row_h };
+                text(dc, row, label, SOFT, f_body, DT_LEFT);
+                let cy = y + row_h / 2;
+                let ctrl = RECT { left: right - ctrl_w, top: cy - ctrl_h / 2, right, bottom: cy - ctrl_h / 2 + ctrl_h };
+                let mut picker_here: Option<(u8, u32, u32, usize)> = None;
+                match id {
+                    "second_mon" => {
+                        let opts = if en {
+                            [("off", SecondMonitorMode::Off), ("sync", SecondMonitorMode::Sync), ("custom", SecondMonitorMode::Independent)]
+                        } else {
+                            [("выкл", SecondMonitorMode::Off), ("копия", SecondMonitorMode::Sync), ("свои", SecondMonitorMode::Independent)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, v.second_mode, f_small, PanelCommand::SetSecondMonitor);
+                    }
+                    "mon_tab" => {
+                        let cur = self.selected_monitor_tab;
+                        let opts = if en {
+                            [("monitor 1", 0usize), ("monitor 2", 1usize)]
+                        } else {
+                            [("монитор 1", 0usize), ("монитор 2", 1usize)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, cur, f_small, PanelCommand::SelectMonitorTab);
+                    }
+                    "view" => {
+                        let opts = if en {
+                            [("window", DisplayMode::CmdWindow), ("fullscreen", DisplayMode::Fullscreen)]
+                        } else {
+                            [("окно", DisplayMode::CmdWindow), ("весь экран", DisplayMode::Fullscreen)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, dm, f_small, PanelCommand::SetDisplayMode);
+                    }
+                    "quality" => {
+                        let opts = if en {
+                            [("ultra", FontPreset::UltraHd), ("high", FontPreset::Small), ("medium", FontPreset::Medium), ("basic", FontPreset::Large)]
+                        } else {
+                            [("ультра", FontPreset::UltraHd), ("высокое", FontPreset::Small), ("среднее", FontPreset::Medium), ("базовое", FontPreset::Large)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, fp, f_small, PanelCommand::SetFontPreset);
+                    }
+                    "fps" => self.segmented(dc, ctrl, id, &[("30", 30u32), ("60", 60u32)], v.fps_cap, f_small, PanelCommand::SetFpsCap),
+                    "anim_speed" => self.stepper(
+                        dc,
+                        ctrl,
+                        id,
+                        &format!("{:.2}×", v.anim_speed),
+                        PanelCommand::AnimSpeedStep(-0.25),
+                        PanelCommand::AnimSpeedStep(0.25),
+                        f_body,
+                        f_small,
+                    ),
+                    "audio_react" => self.switch(row, right, id, v.audio_react, PanelCommand::ToggleAudioReact),
+                    "auto_rotate" => {
+                        let opts = if en {
+                            [("off", 0u32), ("15m", 15u32), ("30m", 30u32), ("1h", 60u32)]
+                        } else {
+                            [("выкл", 0u32), ("15м", 15u32), ("30м", 30u32), ("1ч", 60u32)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, v.auto_rotate_mins, f_small, PanelCommand::SetAutoRotate);
+                    }
+                    "clock_sec" => self.switch(row, right, id, v.clock_seconds, PanelCommand::ToggleClockSeconds),
+                    "clock_12h" => self.switch(row, right, id, v.clock_12h, PanelCommand::ToggleClock12h),
+                    "globe_city" => self.stepper(
+                        dc,
+                        ctrl,
+                        id,
+                        presets::globe_city_name(v.globe_city, v.lang),
+                        PanelCommand::GlobeCityStep(-1),
+                        PanelCommand::GlobeCityStep(1),
+                        f_body,
+                        f_small,
+                    ),
+                    "sleep" => {
+                        let opts = if en {
+                            [("off", SleepMode::Off), ("games", SleepMode::Fullscreen), ("maximized", SleepMode::Maximized), ("any", SleepMode::AnyWindow)]
+                        } else {
+                            [("выкл", SleepMode::Off), ("игры", SleepMode::Fullscreen), ("развёрнутые", SleepMode::Maximized), ("любые", SleepMode::AnyWindow)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, sm, f_small, PanelCommand::SetSleepMode);
+                    }
+                    "bg" => {
+                        let cur = v.bg.unwrap_or(presets::DEFAULT_BG);
+                        self.color_chip(row, right, id, cur, picker_target == Some(PICKER_BG), PanelCommand::TogglePicker(PICKER_BG));
+                        picker_here = Some((PICKER_BG, cur, presets::DEFAULT_BG, usize::MAX));
+                    }
+                    "desk" => {
+                        let cur = v.desk.unwrap_or(DEFAULT_DESK);
+                        self.color_chip(row, right, id, cur, picker_target == Some(PICKER_DESK), PanelCommand::TogglePicker(PICKER_DESK));
+                        picker_here = Some((PICKER_DESK, cur, DEFAULT_DESK, usize::MAX));
+                    }
+                    "lyrics" => self.switch(row, right, id, v.lyrics_on, PanelCommand::ToggleLyrics),
+                    "glow_str" => self.stepper(
+                        dc,
+                        ctrl,
+                        id,
+                        &format!("{}%", v.lyric_glow),
+                        PanelCommand::LyricGlowStep(-25),
+                        PanelCommand::LyricGlowStep(25),
+                        f_body,
+                        f_small,
+                    ),
+                    "glow_col" => {
+                        let cur = v.lyric_glow_color.unwrap_or(DEFAULT_LYRIC_GLOW);
+                        self.color_chip(row, right, id, cur, picker_target == Some(PICKER_LYRIC), PanelCommand::TogglePicker(PICKER_LYRIC));
+                        picker_here = Some((PICKER_LYRIC, cur, DEFAULT_LYRIC_GLOW, usize::MAX));
+                    }
+                    "island_on" => self.switch(row, right, id, isl, PanelCommand::ToggleDynamicIsland),
+                    "island_in" => {
+                        let opts = if en {
+                            [("eq", IslandContent::Eq), ("lyrics", IslandContent::Lyrics), ("track", IslandContent::Track), ("combo", IslandContent::Combo)]
+                        } else {
+                            [("экв", IslandContent::Eq), ("лирики", IslandContent::Lyrics), ("трек", IslandContent::Track), ("комбо", IslandContent::Combo)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, ic, f_small, PanelCommand::SetIslandContent);
+                    }
+                    "island_bass" => self.switch(row, right, id, ib, PanelCommand::ToggleIslandBass),
+                    "island_smart" => self.switch(row, right, id, v.island_smart, PanelCommand::ToggleIslandSmart),
+                    "island_hide" => self.switch(row, right, id, ihide, PanelCommand::ToggleIslandAutoHide),
+                    "island_style" => {
+                        let opts = if en {
+                            [("pill", IslandStyle::Pill), ("notch", IslandStyle::Notch)]
+                        } else {
+                            [("капсула", IslandStyle::Pill), ("чёлка", IslandStyle::Notch)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, ist, f_small, PanelCommand::SetIslandStyle);
+                    }
+                    "island_size" => {
+                        let opts = if en {
+                            [("mini", IslandSize::Small), ("medium", IslandSize::Medium), ("large", IslandSize::Large), ("max", IslandSize::Max)]
+                        } else {
+                            [("мини", IslandSize::Small), ("средний", IslandSize::Medium), ("большой", IslandSize::Large), ("макс", IslandSize::Max)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, isz, f_small, PanelCommand::SetIslandSize);
+                    }
+                    "lyrics_off" => {
+                        let off = v.lyrics_offset.unwrap_or(0.0);
+                        let fmt = if en { format!("{:+.2} s", off) } else { format!("{:+.2} с", off) };
+                        self.stepper(
+                            dc,
+                            ctrl,
+                            id,
+                            &fmt,
+                            PanelCommand::LyricsNudge(-0.25),
+                            PanelCommand::LyricsNudge(0.25),
+                            f_body,
+                            f_small,
+                        );
+                    }
+                    "hide_icons" => self.switch(row, right, id, v.hide_icons, PanelCommand::ToggleDesktopIcons),
+                    "clear_tb" => {
+                        let on = v.taskbar_style == TaskbarStyle::Clear;
+                        let next = if on { TaskbarStyle::Normal } else { TaskbarStyle::Clear };
+                        self.switch(row, right, id, on, PanelCommand::SetTaskbarStyle(next));
+                    }
+                    "autostart" => self.switch(row, right, id, v.autostart, PanelCommand::ToggleAutostart),
+                    _ => {
+                        let i = active_preset.unwrap_or(0);
+                        let cur = presets::ink_of(i);
+                        self.color_chip(row, right, id, cur, picker_target == Some(PICKER_INK), PanelCommand::TogglePicker(PICKER_INK));
+                        picker_here = Some((PICKER_INK, cur, presets::pack(PRESETS[i].3), i));
+                    }
+                }
+                y += row_h;
+                if let Some((target, cur, def, preset)) = picker_here {
+                    let open = picker_target == Some(target);
+                    let k = self.anim(key_of("picker", &target.to_string()), if open { 1.0 } else { 0.0 });
+                    let ph = (picker_full as f32 * k).round() as i32;
+                    if ph > 0 {
+                        let area = RECT { left: x0, top: y, right, bottom: y + picker_full };
+                        let saved = self.clip;
+                        if let Some(c) = intersect(&RECT { bottom: y + ph, ..area }, &saved) {
+                            self.set_clip(dc, c);
+                            if open {
+                                self.paint_picker(dc, area, cur, def, preset, f_small, v.lang);
+                            }
+                            self.set_clip(dc, saved);
+                        }
+                        y += ph;
+                    }
+                }
+                if ri != last {
+                    self.fill_rect(RECT { left: x0, top: y - 1, right, bottom: y }, HAIR);
+                }
+            }
+        }
+
+        y += self.px(16);
+        let bh = self.px(28);
+        let armed = self.reset_armed.is_some_and(|t| t.elapsed().as_secs_f32() < 3.0);
+        let reset = if armed {
+            t("точно сбросить?", "confirm reset?")
+        } else {
+            t("сбросить", "reset")
+        };
+        let mut bx = x0;
+        for (lbl, cmd, hot) in [
+            (t("перезапустить", "restart"), PanelCommand::Restart, TEXT),
+            (t("лог", "log"), PanelCommand::OpenLog, TEXT),
+            (reset, PanelCommand::ResetSettings, DANGER),
+        ] {
+            let bw = text_width(dc, lbl, f_small);
+            let rc = RECT { left: bx, top: y, right: bx + bw, bottom: y + bh };
+            if armed && hot == DANGER {
+                text(dc, rc, lbl, DANGER, f_small, DT_LEFT);
+                self.hit(rc, key_of("tb", "reset_confirm"), cmd);
+            } else {
+                self.text_button(dc, rc, lbl, f_small, hot, cmd, DT_LEFT);
+            }
+            bx += bw + self.px(24);
+        }
+        let quit_lbl = t("выйти", "quit");
+        let ew = text_width(dc, quit_lbl, f_small);
+        self.text_button(dc, RECT { left: right - ew, top: y, right, bottom: y + bh }, quit_lbl, f_small, DANGER, PanelCommand::Exit, DT_RIGHT);
+        y += bh + self.px(16);
+        self.paint_scrollbar(view, y + off - hdr_h, right + self.px(9));
+    }
+}
+
+impl Drop for ControlPanel {
+    fn drop(&mut self) {
+        self.release_buf();
+        self.release_fonts();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hsv_roundtrip() {
+        for c in [(255u8, 0u8, 0u8), (12, 200, 90), (40, 40, 40), (255, 255, 255), (0, 0, 0), (150, 190, 255)] {
+            let (h, s, v) = rgb_to_hsv(c);
+            let back = hsv_to_rgb(h, s, v);
+            assert!((back.0 as i32 - c.0 as i32).abs() <= 1 && (back.1 as i32 - c.1 as i32).abs() <= 1 && (back.2 as i32 - c.2 as i32).abs() <= 1, "{:?} {:?}", c, back);
+        }
+    }
+}
