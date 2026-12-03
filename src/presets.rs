@@ -97,11 +97,6 @@ static GLOBE_CITY: AtomicU8 = AtomicU8::new(0);
 static CURSOR_X: AtomicU32 = AtomicU32::new(0);
 static CURSOR_Y: AtomicU32 = AtomicU32::new(0);
 static CURSOR_SET: AtomicBool = AtomicBool::new(false);
-static ACTIVE_MON: AtomicU8 = AtomicU8::new(0);
-static CLICK_X: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-static CLICK_Y: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-static CLICK_PULSE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
-static CLICK_T: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 pub const DEFAULT_BG: u32 = 0x0C0C0E;
 
@@ -110,45 +105,6 @@ pub fn bg_color_pack() -> u32 {
         NONE => 0x040405,
         c => c,
     }
-}
-
-pub fn set_active_monitor(mon: usize) {
-    ACTIVE_MON.store(mon.min(1) as u8, Ordering::Relaxed);
-}
-
-pub fn trigger_click(mon: usize, nx: f32, ny: f32) {
-    let m = mon.min(1);
-    CLICK_X[m].store(nx.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
-    CLICK_Y[m].store(ny.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
-    CLICK_PULSE[m].store(1.0f32.to_bits(), Ordering::Relaxed);
-    CLICK_T[m].store(0.0f32.to_bits(), Ordering::Relaxed);
-}
-
-pub fn tick_clicks(dt: f32) {
-    let dt = dt.clamp(0.0, 0.25);
-    for m in 0..2 {
-        let pulse = f32::from_bits(CLICK_PULSE[m].load(Ordering::Relaxed));
-        if pulse > 0.0 {
-            let next_p = (pulse - dt * 1.15).max(0.0);
-            CLICK_PULSE[m].store(next_p.to_bits(), Ordering::Relaxed);
-            let t = f32::from_bits(CLICK_T[m].load(Ordering::Relaxed)) + dt;
-            CLICK_T[m].store(t.to_bits(), Ordering::Relaxed);
-        }
-    }
-}
-
-pub fn click_state(mon: usize) -> (f32, f32, f32, f32) {
-    let m = mon.min(1);
-    let pulse = f32::from_bits(CLICK_PULSE[m].load(Ordering::Relaxed)).clamp(0.0, 1.0);
-    if pulse <= 0.001 {
-        return (0.0, 0.0, 0.0, 99.0);
-    }
-    (
-        f32::from_bits(CLICK_X[m].load(Ordering::Relaxed)),
-        f32::from_bits(CLICK_Y[m].load(Ordering::Relaxed)),
-        pulse,
-        f32::from_bits(CLICK_T[m].load(Ordering::Relaxed)),
-    )
 }
 
 pub fn path_for(i: usize) -> PathBuf {
@@ -248,10 +204,6 @@ pub struct Ctx {
     pub bass: f32,
     pub cursor_x: f32,
     pub cursor_y: f32,
-    pub click_x: f32,
-    pub click_y: f32,
-    pub click_pulse: f32,
-    pub click_t: f32,
     pub clock_sec: bool,
     pub clock_12h: bool,
     pub globe_city: u8,
@@ -303,7 +255,6 @@ pub fn fill(i: usize, cols: usize, rows: usize, t: f32, out: &mut Vec<Cell>) {
     } else {
         (0.28, 0.14)
     };
-    let (click_x, click_y, click_pulse, click_t) = click_state(ACTIVE_MON.load(Ordering::Relaxed) as usize);
     let ctx = Ctx {
         t,
         cols: cols as f32,
@@ -315,10 +266,6 @@ pub fn fill(i: usize, cols: usize, rows: usize, t: f32, out: &mut Vec<Cell>) {
         bass,
         cursor_x,
         cursor_y,
-        click_x,
-        click_y,
-        click_pulse,
-        click_t,
         clock_sec: CLOCK_SECONDS.load(Ordering::Relaxed),
         clock_12h: CLOCK_12H.load(Ordering::Relaxed),
         globe_city: GLOBE_CITY.load(Ordering::Relaxed),
@@ -478,22 +425,7 @@ pub fn sample(i: usize, x: f32, y: f32, c: &Ctx) -> Cell {
         "matrix" => {
             let xi = x as i32;
             let bg = bgo((0.0, 0.02, 0.01));
-            const GLYPHS: &[char] = &[
-                '0', '1', '2', '5', '7', 'Z', 'X', 'K', '#', '$', '%', '&', '*', '+', '=', '<', '>', ':', '|', '¦',
-                'Ξ', 'ψ', 'λ', 'Ж', 'Ф', 'Я',
-            ];
-            let mut ring_boost = 0.0f32;
-            if c.click_pulse > 0.01 && c.click_t < 1.1 {
-                let cx_c = (c.click_x * 0.5 + 0.5) * w;
-                let cy_c = (c.click_y * 0.5 + 0.5) * h;
-                let aspect_c = (w / (h * 2.0).max(1.0)).max(0.5);
-                let dx = ((x - cx_c) / w.max(1.0)) * aspect_c;
-                let dy = (y - cy_c) / h.max(1.0);
-                let dist = dx.hypot(dy);
-                let r_wave = c.click_t * 1.15;
-                ring_boost = (-((dist - r_wave) / 0.05).powi(2)).exp() * c.click_pulse;
-            }
-            if hash(xi, 0, 5) < 0.25 && ring_boost < 0.18 {
+            if hash(xi, 0, 5) < 0.25 {
                 return cell(' ', bg, bg);
             }
             let speed = 7.0 + hash(xi, 0, 1) * 16.0;
@@ -501,17 +433,17 @@ pub fn sample(i: usize, x: f32, y: f32, c: &Ctx) -> Cell {
             let period = h + len + hash(xi, 0, 3) * h;
             let head = (t * speed + hash(xi, 0, 4) * period) % period;
             let d = head - y;
-            if !(0.0..len).contains(&d) && ring_boost < 0.18 {
+            if !(0.0..len).contains(&d) {
                 return cell(' ', bg, bg);
             }
+            const GLYPHS: &[char] = &[
+                '0', '1', '2', '5', '7', 'Z', 'X', 'K', '#', '$', '%', '&', '*', '+', '=', '<', '>', ':', '|', '¦',
+                'Ξ', 'ψ', 'λ', 'Ж', 'Ф', 'Я',
+            ];
             let gi = (hash(xi, y as i32, (t * 6.0 + hash(xi, 9, 9) * 7.0) as u32) * GLYPHS.len() as f32) as usize;
-            let k = if (0.0..len).contains(&d) { 1.0 - d / len } else { ring_boost * 0.65 };
-            let fg = if d < 1.0 && (0.0..len).contains(&d) {
-                mix(c.ink, WHITE, 0.75)
-            } else {
-                mix(scale(c.ink, (0.25 + 0.75 * k).clamp(0.0, 1.0)), WHITE, ring_boost * 0.85)
-            };
-            cell(GLYPHS[gi % GLYPHS.len()], fg, mix(bg, c.ink, ring_boost * 0.22))
+            let k = 1.0 - d / len;
+            let fg = if d < 1.0 { mix(c.ink, WHITE, 0.75) } else { scale(c.ink, 0.25 + 0.75 * k) };
+            cell(GLYPHS[gi % GLYPHS.len()], fg, bg)
         }
         "stars" => {
             let mut bg = night_sky(y, h);
@@ -579,20 +511,7 @@ pub fn sample(i: usize, x: f32, y: f32, c: &Ctx) -> Cell {
             let lag = (sweep - a).rem_euclid(TAU);
             let trail = (1.0 - lag / 1.6).max(0.0);
             let ring = ((r / rmax * 4.0).fract() < 0.06) || dx.abs() < 0.3 || dy.abs() < 0.5;
-            let mut base = mix(bg, scale(c.ink, 0.35), trail * 0.6);
-            if c.click_pulse > 0.01 && c.click_t < 1.0 {
-                let pcx = (c.click_x * 0.5 + 0.5) * w;
-                let pcy = (c.click_y * 0.5 + 0.5) * h;
-                let pd = ((x - pcx) * 0.5).hypot(y - pcy) / rmax.max(1.0);
-                let pr = c.click_t * 0.85;
-                let pulse = (-((pd - pr) / 0.06).powi(2)).exp() * c.click_pulse;
-                if pulse > 0.15 {
-                    base = mix(base, c.ink, pulse * 0.45);
-                    if (pd - pr).abs() < 0.03 {
-                        return cell('◎', mix(c.ink, WHITE, 0.5), base);
-                    }
-                }
-            }
+            let base = mix(bg, scale(c.ink, 0.35), trail * 0.6);
             let blip = hash((x / 3.0) as i32, (y / 2.0) as i32, 70) < 0.012;
             if blip && trail > 0.05 {
                 return cell('●', scale(c.ink, 0.4 + trail), base);
@@ -1032,16 +951,6 @@ fn aquarium(x: f32, y: f32, c: &Ctx) -> Cell {
             return cell(ch, mix(c.ink, WHITE, 0.65), bg);
         }
     }
-    if c.click_pulse > 0.01 && c.click_t < 1.15 && y >= surf {
-        let cx_c = (c.click_x * 0.5 + 0.5) * w;
-        let cy_c = (c.click_y * 0.5 + 0.5) * h;
-        let d = ((x - cx_c) * 0.5 / h.max(1.0)).hypot((y - cy_c) / h.max(1.0));
-        let r_w = c.click_t * 0.65;
-        let ring = (-((d - r_w) / 0.032).powi(2)).exp() * c.click_pulse;
-        if ring > 0.25 {
-            return cell(if ring > 0.55 { '○' } else { '·' }, mix(c.ink, WHITE, ring * 0.8), mix(bg, WHITE, ring * 0.18));
-        }
-    }
     cell(' ', bg, bg)
 }
 
@@ -1329,7 +1238,7 @@ fn watching_eye_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     ];
     const GLITCH_CHARS: &[char] = &['W', '&', 'W', '&', 'M', 'W', '%', '#'];
     let (w, h, t) = (cols.max(1) as f32, rows.max(1) as f32, c.t);
-    let bass = (c.bass + c.click_pulse * 0.72).clamp(0.0, 1.0);
+    let bass = c.bass.clamp(0.0, 1.0);
     let base_bg = bgo((0.010, 0.006, 0.008));
 
     let rx_cells = (w * 0.42).max(4.0);
@@ -1339,20 +1248,14 @@ fn watching_eye_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     let cx = w * 0.50;
     let cy = h * 0.51;
 
-    // Natural quick blink every 6.2s OR fast blink reflex when clicking the desktop!
+    // Natural quick blink once every 6.2s (open at t=3.2, 3.7, 6.0, 12.0).
     let bt = t.rem_euclid(6.2);
-    let click_blink = if c.click_pulse > 0.1 && c.click_t < 0.24 {
-        1.0 - ((c.click_t / 0.24) * PI).sin().powf(1.3) * 0.94
-    } else {
-        1.0
-    };
-    let auto_blink = if (5.72..5.94).contains(&bt) {
+    let blink = if (5.72..5.94).contains(&bt) {
         let p = (bt - 5.72) / 0.22;
         1.0 - (p * PI).sin().powf(1.4) * 0.94
     } else {
         1.0
     };
-    let blink = auto_blink.min(click_blink);
 
     // Smooth cursor tracking across full sclera without colliding with corners.
     let mut gx = c.cursor_x * 0.36 + 0.05;
@@ -1617,7 +1520,7 @@ fn crimson_eye_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     ];
     const GLITCH_CHARS: &[char] = &['W', '&', 'M', '%', '#', '8', '$', '='];
     let (w, h, t) = (cols.max(1) as f32, rows.max(1) as f32, c.t);
-    let bass = (c.bass + c.click_pulse * 0.85).clamp(0.0, 1.0);
+    let bass = c.bass.clamp(0.0, 1.0);
     let base_bg = bgo((0.008, 0.004, 0.006));
 
     // Wide dramatic almond eye spanning ~86% width, aspect-corrected (cells are ~1:2 w:h).
@@ -1628,20 +1531,14 @@ fn crimson_eye_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     let cx = w * 0.50;
     let cy = h * 0.50;
 
-    // Occasional natural quick blink every 6.6s OR sharp blink reflex on desktop click!
+    // Occasional natural quick blink every 6.6s (wide open at t=3.2, 3.7, 4.1, 12.0).
     let bt = t.rem_euclid(6.6);
-    let click_blink = if c.click_pulse > 0.1 && c.click_t < 0.24 {
-        1.0 - ((c.click_t / 0.24) * PI).sin().powf(1.4) * 0.96
-    } else {
-        1.0
-    };
-    let auto_blink = if (5.92..6.14).contains(&bt) {
+    let blink = if (5.92..6.14).contains(&bt) {
         let p = (bt - 5.92) / 0.22;
         1.0 - (p * PI).sin().powf(1.5) * 0.96
     } else {
         1.0
     };
-    let blink = auto_blink.min(click_blink);
 
     // Real mouse cursor tracking -> 3D yaw & pitch rotation across the whole eyeball!
     let mut gx = c.cursor_x * 0.34;
@@ -2634,15 +2531,14 @@ fn creation_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     let h = ph as f32;
     let aspect = (w / h).max(0.6);
     let t = c.t;
-    let click_p = c.click_pulse;
-    let bass = (c.bass + click_p * 1.1).clamp(0.0, 1.4);
+    let bass = c.bass.clamp(0.0, 1.0);
     let base_bg = bgo((0.004, 0.004, 0.005));
 
-    // Calm cycle (~5.4s): reach approaches peak at u ~ 0.5, igniting a gentle spark; bass or desktop click surges spark!
+    // Calm cycle (~5.4s): reach approaches peak at u ~ 0.5, igniting a gentle spark; bass surges spark & glow!
     let cycle = (t * 1.15).sin(); // [-1..1]
     let reach = 0.5 + 0.5 * cycle; // [0..1]
     let idle_spark = smoothstep(0.72, 0.99, reach).powf(1.5) * 0.72;
-    let spark_power = (idle_spark + bass * 0.95).clamp(0.0, 1.55);
+    let spark_power = (idle_spark + bass * 0.95).clamp(0.0, 1.35);
 
     // Subtle floating motion + micro-reach toward center (keeps authentic wide gap at rest).
     let l_reach_x = (reach - 0.5) * 0.055 + bass * 0.025;
@@ -2882,16 +2778,6 @@ fn creation_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
                     let halo = (-min_arc_d * 26.0).exp() * 0.42 * spark_power;
                     bg = mix(bg, spark_col, halo.clamp(0.0, 0.85));
                     bg = mix(bg, spark_core, core.clamp(0.0, 1.0));
-                }
-
-                // Golden expanding shockwave ring from desktop click!
-                if click_p > 0.01 && c.click_t < 1.1 {
-                    let cd = (sx - c.click_x * aspect).hypot(sy - c.click_y);
-                    let r_w = c.click_t * 1.45;
-                    let wave = (-((cd - r_w) / 0.045).powi(2)).exp() * click_p * 0.65;
-                    if wave > 0.01 {
-                        bg = mix(bg, spark_core, wave.clamp(0.0, 0.75));
-                    }
                 }
 
                 pix[row_off + px] = bg;

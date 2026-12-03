@@ -326,9 +326,7 @@ fn sample_bilinear(frame: &MediaFrame, w: usize, h: usize, u: f32, v: f32) -> (u
     (mix4(0), mix4(1), mix4(2))
 }
 
-/// Renders an aspect-preserved Pixel-Art ('▀') or ASCII representation of a loaded image / GIF,
-/// including subtle interactive desktop-click ripples!
-#[allow(clippy::too_many_arguments)]
+/// Renders an aspect-preserved Pixel-Art ('▀') or ASCII representation of a loaded image / GIF.
 pub fn render_media(
     media: &DecodedMedia,
     cols: usize,
@@ -337,10 +335,6 @@ pub fn render_media(
     ascii: bool,
     bg_color: u32,
     tint_color: Option<u32>,
-    click_x: f32,
-    click_y: f32,
-    click_pulse: f32,
-    click_t: f32,
     out: &mut Vec<Cell>,
 ) {
     const RAMP: &[char] = &[
@@ -379,27 +373,9 @@ pub fn render_media(
         (bg_color & 0xff) as u8,
     );
 
-    let ripple_on = click_pulse > 0.01 && click_t < 1.25;
-    let ripple_r = click_t * 0.95;
-
     let sample_screen = |sx: f32, sy: f32| -> u32 {
-        let mut sx_s = sx;
-        let mut sy_s = sy;
-        let mut boost = 0.0f32;
-        if ripple_on {
-            let dx = (sx - (click_x * 0.5 + 0.5)) * screen_aspect;
-            let dy = sy - (click_y * 0.5 + 0.5);
-            let dist = dx.hypot(dy).max(0.001);
-            let ring = (-((dist - ripple_r) / 0.055).powi(2)).exp() * click_pulse;
-            if ring > 0.01 {
-                let push = (ring * 0.018) / dist;
-                sx_s -= dx * push / screen_aspect;
-                sy_s -= dy * push;
-                boost = ring * 0.35;
-            }
-        }
-        let u = (sx_s - x0) / draw_w;
-        let v = (sy_s - y0) / draw_h;
+        let u = (sx - x0) / draw_w;
+        let v = (sy - y0) / draw_h;
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
             return bg_bgr;
         }
@@ -409,11 +385,6 @@ pub fn render_media(
             r = (r as f32 * 0.45 + lum * tr.0 * 0.55).round().clamp(0.0, 255.0) as u8;
             g = (g as f32 * 0.45 + lum * tr.1 * 0.55).round().clamp(0.0, 255.0) as u8;
             b = (b as f32 * 0.45 + lum * tr.2 * 0.55).round().clamp(0.0, 255.0) as u8;
-        }
-        if boost > 0.005 {
-            r = (r as f32 + (255.0 - r as f32) * boost).round().clamp(0.0, 255.0) as u8;
-            g = (g as f32 + (255.0 - g as f32) * boost).round().clamp(0.0, 255.0) as u8;
-            b = (b as f32 + (255.0 - b as f32) * boost).round().clamp(0.0, 255.0) as u8;
         }
         rgb(r, g, b)
     };
@@ -457,7 +428,6 @@ pub fn render_media(
 }
 
 /// Renders media into `buf`, marking only rows that actually changed dirty!
-#[allow(clippy::too_many_arguments)]
 pub fn render_to_buffer(
     media: &DecodedMedia,
     buf: &mut TerminalBuffer,
@@ -465,10 +435,6 @@ pub fn render_to_buffer(
     ascii: bool,
     bg_color: u32,
     tint_color: Option<u32>,
-    click_x: f32,
-    click_y: f32,
-    click_pulse: f32,
-    click_t: f32,
 ) {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<Cell>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -476,20 +442,7 @@ pub fn render_to_buffer(
     let cols = buf.cols;
     let rows = buf.rows;
     SCRATCH.with_borrow_mut(|next| {
-        render_media(
-            media,
-            cols,
-            rows,
-            t,
-            ascii,
-            bg_color,
-            tint_color,
-            click_x,
-            click_y,
-            click_pulse,
-            click_t,
-            next,
-        );
+        render_media(media, cols, rows, t, ascii, bg_color, tint_color, next);
         for y in 0..rows {
             let mut dirty = false;
             for x in 0..cols {

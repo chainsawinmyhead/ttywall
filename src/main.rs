@@ -169,8 +169,6 @@ struct AppState {
     dismissed_update: String,
     dismissed_notice: String,
     eye_gaze: [(f32, f32); 2],
-    lbutton_down: bool,
-    last_click_tick: Instant,
     audio: Option<audio::AudioMeter>,
     audio_bands: audio::AudioBands,
 
@@ -383,69 +381,6 @@ impl AppState {
             dismissed_notice: self.dismissed_notice.clone(),
         };
         config::save(&cfg);
-    }
-
-    fn poll_desktop_click(&mut self) {
-        #[link(name = "user32")]
-        extern "system" {
-            fn GetAsyncKeyState(v_key: i32) -> i16;
-            fn WindowFromPoint(pt: POINT) -> HWND;
-            fn GetAncestor(hwnd: HWND, ga_flags: u32) -> HWND;
-        }
-        let now = Instant::now();
-        let dt = now.duration_since(self.last_click_tick).as_secs_f32().clamp(0.0, 0.25);
-        self.last_click_tick = now;
-        presets::tick_clicks(dt);
-
-        let down = unsafe { GetAsyncKeyState(0x01) } < 0;
-        let rising = down && !self.lbutton_down;
-        self.lbutton_down = down;
-        if !rising {
-            return;
-        }
-
-        let mut pt: POINT = unsafe { zeroed() };
-        if unsafe { GetCursorPos(&mut pt) } == 0 {
-            return;
-        }
-        let is_desktop_cls = |hwnd: HWND| -> bool {
-            if hwnd == 0 {
-                return false;
-            }
-            if hwnd == self.wallpaper_hwnd {
-                return true;
-            }
-            let mut cls = [0u16; 64];
-            let n = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
-            if n <= 0 {
-                return false;
-            }
-            let name = String::from_utf16_lossy(&cls[..n as usize]);
-            matches!(
-                name.as_str(),
-                "Progman" | "WorkerW" | "SysListView32" | "SHELLDLL_DefView" | "TtyWallCanvasClass"
-            )
-        };
-        let hit = unsafe { WindowFromPoint(pt) };
-        let root = unsafe { GetAncestor(hit, 2) };
-        if !is_desktop_cls(hit) && !is_desktop_cls(root) {
-            return;
-        }
-
-        for (mi, m) in self.monitors.iter().enumerate().take(2) {
-            let r = m.rect_screen;
-            if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
-                let hw = ((r.right - r.left) as f32 * 0.5).max(1.0);
-                let hh = ((r.bottom - r.top) as f32 * 0.5).max(1.0);
-                let cx = (r.left + r.right) as f32 * 0.5;
-                let cy = (r.top + r.bottom) as f32 * 0.5;
-                let nx = ((pt.x as f32 - cx) / hw).clamp(-1.0, 1.0);
-                let ny = ((pt.y as f32 - cy) / hh).clamp(-1.0, 1.0);
-                presets::trigger_click(mi, nx, ny);
-                self.force_redraw = true;
-                break;
-            }
-        }
     }
 
     fn update_eye_gaze(&mut self, mon_idx: usize, dt: f32) {
@@ -948,7 +883,6 @@ impl AppState {
             self.audio_bands = audio::AudioBands::default();
             presets::set_audio_react(self.audio_react, 0.0);
         }
-        self.poll_desktop_click();
         if run_gen0 {
             let step0 = if let Some((src, st, phase)) = &mut self.native0 {
                 let dt = now.duration_since(*st).as_secs_f32().clamp(0.0, 0.1);
@@ -959,7 +893,6 @@ impl AppState {
                 None
             };
             if let Some((src, ph, dt)) = step0 {
-                presets::set_active_monitor(0);
                 match src {
                     NativeSource::Preset(pi) => {
                         if matches!(presets::PRESETS[pi].0, "eye" | "crimsoneye") {
@@ -971,7 +904,6 @@ impl AppState {
                     }
                     NativeSource::Media(ref path) => {
                         if let Some(m) = media::get_or_load(path) {
-                            let (cx, cy, cp, ct) = presets::click_state(0);
                             if let Ok(mut b0) = self.buf0.lock() {
                                 media::render_to_buffer(
                                     &m,
@@ -980,10 +912,6 @@ impl AppState {
                                     self.media_ascii,
                                     presets::bg_color_pack(),
                                     self.media_tint,
-                                    cx,
-                                    cy,
-                                    cp,
-                                    ct,
                                 );
                             }
                         }
@@ -1001,7 +929,6 @@ impl AppState {
                 None
             };
             if let Some((src, ph, dt)) = step1 {
-                presets::set_active_monitor(1);
                 match src {
                     NativeSource::Preset(pi) => {
                         if matches!(presets::PRESETS[pi].0, "eye" | "crimsoneye") {
@@ -1013,7 +940,6 @@ impl AppState {
                     }
                     NativeSource::Media(ref path) => {
                         if let Some(m) = media::get_or_load(path) {
-                            let (cx, cy, cp, ct) = presets::click_state(1);
                             if let Ok(mut b1) = self.buf1.lock() {
                                 media::render_to_buffer(
                                     &m,
@@ -1022,10 +948,6 @@ impl AppState {
                                     self.media_ascii,
                                     presets::bg_color_pack(),
                                     self.media_tint,
-                                    cx,
-                                    cy,
-                                    cp,
-                                    ct,
                                 );
                             }
                         }
@@ -2936,8 +2858,6 @@ fn main() {
             dismissed_update: saved_cfg.dismissed_update.clone(),
             dismissed_notice: saved_cfg.dismissed_notice.clone(),
             eye_gaze: [(0.0, 0.0); 2],
-            lbutton_down: false,
-            last_click_tick: Instant::now(),
             audio: None,
             audio_bands: audio::AudioBands::default(),
             user_paused: false,
