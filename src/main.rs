@@ -1431,7 +1431,7 @@ impl AppState {
                 let is_featured = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "canal_breeze.bat" | "lofi_rain_room.bat"));
+                    .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "flower.bat" | "canal_breeze.bat" | "lofi_rain_room.bat"));
                 if !is_featured && path.is_file() {
                     let fallback = presets::path_for(0);
                     if self.script_mon0.as_ref() == Some(&path) {

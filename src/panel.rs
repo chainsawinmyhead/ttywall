@@ -143,6 +143,7 @@ const THUMB_T: f32 = 6.0;
 const FEATURED_BATS: &[(&str, &str, &str)] = &[
     ("canal_breeze.bat", "уютный канал и ива", "cozy canal & willow"),
     ("lofi_rain_room.bat", "лофай-комната в дождь", "lofi rain room"),
+    ("flower.bat", "3d роза", "3d rose"),
 ];
 
 const CANAL_THUMB: &[u8] = include_bytes!("../wallpapers/canal_breeze.rgb");
@@ -377,7 +378,32 @@ fn featured_thumb_source(fi: usize, t: f32, animated: bool) -> Vec<[f32; 3]> {
             }
             px
         }
-        _ => rgb_thumb_source(LOFI_THUMB),
+        _ => {
+            let mut px = vec![[12.0, 12.0, 15.0]; TW * TH];
+            let rot = t * 0.55;
+            for y in 0..TH {
+                for x in 0..TW {
+                    let ux = (x as f32 - TW as f32 * 0.5) / (TH as f32 * 0.44);
+                    let uy = (y as f32 - TH as f32 * 0.52) / (TH as f32 * 0.44);
+                    let r = ux.hypot(uy);
+                    if r > 0.98 {
+                        continue;
+                    }
+                    let ang = uy.atan2(ux) + rot;
+                    let swirl = (r * 7.5 - ang * 2.0).sin() * 0.5 + 0.5;
+                    let cup = ((1.0 - r).max(0.0)).powf(0.55);
+                    let petal = (0.35 + 0.65 * swirl) * cup * (0.7 + 0.3 * (ang * 5.0 + r * 4.0).cos());
+                    if petal > 0.14 {
+                        let lum = ((petal - 0.14) / 0.86).clamp(0.0, 1.0);
+                        let p = &mut px[y * TW + x];
+                        p[0] = 48.0 + 207.0 * lum;
+                        p[1] = 10.0 + 135.0 * lum * lum;
+                        p[2] = 28.0 + 165.0 * lum.powf(1.3);
+                    }
+                }
+            }
+            px
+        }
     }
 }
 

@@ -21,6 +21,7 @@ use crate::config::Lang;
 use crate::logger;
 
 const EMBEDDED_PRESETS: &[(&str, &[u8])] = &[
+    ("flower.bat", include_bytes!("../wallpapers/flower.bat")),
     ("canal_breeze.bat", include_bytes!("../wallpapers/canal_breeze.bat")),
     ("lofi_rain_room.bat", include_bytes!("../wallpapers/lofi_rain_room.bat")),
 ];
@@ -31,7 +32,6 @@ const OBSOLETE_PRESETS: &[&str] = &[
     "sakura_fuji.bat",
     "rainy_fog_city.bat",
     "flower_meadow.bat",
-    "flower.bat",
 ];
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -43,6 +43,8 @@ pub fn friendly_script_label(file_name: &str, lang: Lang) -> String {
         ("canal_breeze.bat", Lang::En) => "Cozy Canal & Willow (canal_breeze.bat)".to_string(),
         ("lofi_rain_room.bat", Lang::Ru) => "Лофай-комната в дождь (lofi_rain_room.bat)".to_string(),
         ("lofi_rain_room.bat", Lang::En) => "Lofi Rain Room (lofi_rain_room.bat)".to_string(),
+        ("flower.bat", Lang::Ru) => "3D Роза (flower.bat)".to_string(),
+        ("flower.bat", Lang::En) => "3D Rose (flower.bat)".to_string(),
         _ => file_name.to_string(),
     }
 }
