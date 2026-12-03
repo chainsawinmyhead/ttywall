@@ -21,7 +21,6 @@ use crate::config::Lang;
 use crate::logger;
 
 const EMBEDDED_PRESETS: &[(&str, &[u8])] = &[
-    ("flower.bat", include_bytes!("../wallpapers/flower.bat")),
     ("canal_breeze.bat", include_bytes!("../wallpapers/canal_breeze.bat")),
     ("lofi_rain_room.bat", include_bytes!("../wallpapers/lofi_rain_room.bat")),
 ];
@@ -32,6 +31,7 @@ const OBSOLETE_PRESETS: &[&str] = &[
     "sakura_fuji.bat",
     "rainy_fog_city.bat",
     "flower_meadow.bat",
+    "flower.bat",
 ];
 
 const RUN_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -43,8 +43,6 @@ pub fn friendly_script_label(file_name: &str, lang: Lang) -> String {
         ("canal_breeze.bat", Lang::En) => "Cozy Canal & Willow (canal_breeze.bat)".to_string(),
         ("lofi_rain_room.bat", Lang::Ru) => "Лофай-комната в дождь (lofi_rain_room.bat)".to_string(),
         ("lofi_rain_room.bat", Lang::En) => "Lofi Rain Room (lofi_rain_room.bat)".to_string(),
-        ("flower.bat", Lang::Ru) => "3D Роза (flower.bat)".to_string(),
-        ("flower.bat", Lang::En) => "3D Rose (flower.bat)".to_string(),
         _ => file_name.to_string(),
     }
 }
@@ -99,7 +97,7 @@ pub fn scan_bat_scripts(app_wallpapers_dir: &Path) -> Vec<PathBuf> {
                 let path = entry.path();
                 if path.is_file() {
                     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                        if ext.eq_ignore_ascii_case("bat") {
+                        if ext.eq_ignore_ascii_case("bat") || crate::media::is_media_file(&path) {
                             let key = path
                                 .file_name()
                                 .map(|s| s.to_string_lossy().to_lowercase())
@@ -122,11 +120,11 @@ pub fn scan_bat_scripts(app_wallpapers_dir: &Path) -> Vec<PathBuf> {
     list
 }
 
-pub fn pick_and_import_bat(hwnd: HWND, wallpapers_dir: &Path, lang: Lang) -> Option<PathBuf> {
-    let filter = to_wide("Batch scripts (*.bat)\0*.bat\0All files (*.*)\0*.*\0");
+pub fn pick_and_import_wallpaper(hwnd: HWND, wallpapers_dir: &Path, lang: Lang) -> Option<PathBuf> {
+    let filter = to_wide("Images, GIF & Scripts (*.png;*.jpg;*.gif;*.bmp;*.webp;*.bat)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.tif;*.tiff;*.bat\0All files (*.*)\0*.*\0");
     let title = to_wide(match lang {
-        Lang::Ru => "Выберите .bat анимацию",
-        Lang::En => "Select .bat animation",
+        Lang::Ru => "Выберите картинку, GIF или .bat обои",
+        Lang::En => "Select image, GIF or .bat wallpaper",
     });
     let mut file_buf = vec![0u16; 4096];
 

@@ -4,6 +4,7 @@ mod audio;
 mod earth;
 mod config;
 mod lyrics;
+mod media;
 mod vsync;
 mod conpty;
 mod desktop;
@@ -62,7 +63,7 @@ use renderer::{
 };
 use taskbar_fx::TaskbarStyle;
 use terminal::TerminalBuffer;
-use updates::{UpdateSnapshot, Updater, WM_APP_UPDATE};
+use updates::{UpdateSnapshot, Updater, WM_APP_UPDATE, WPARAM_UPDATE_RESTART};
 use widget::{TaskbarWidget, WM_APP_TRAY};
 
 const TIMER_FRAME: usize = 1;
@@ -80,6 +81,12 @@ fn frame_interval_for_fps(fps: u32) -> u32 {
 fn write_fps_file(fps: u32) {
     let path = logger::app_data_dir().join("fps.txt");
     let _ = std::fs::write(path, fps.to_string());
+}
+
+#[derive(Clone)]
+enum NativeSource {
+    Preset(usize),
+    Media(PathBuf),
 }
 
 struct AppState {
@@ -122,8 +129,8 @@ struct AppState {
     auto_paused1: bool,
     sleep_mode0: SleepMode,
     sleep_mode1: SleepMode,
-    native0: Option<(usize, Instant, f32)>,
-    native1: Option<(usize, Instant, f32)>,
+    native0: Option<(NativeSource, Instant, f32)>,
+    native1: Option<(NativeSource, Instant, f32)>,
     panel_fade: Option<(Instant, bool, u8)>,
     panel_alpha: u8,
     panel_timer_active: bool,
@@ -155,10 +162,15 @@ struct AppState {
     track_progress: Option<f32>,
     vsync: Option<vsync::Vsync>,
     hide_icons: bool,
+    media_ascii: bool,
+    media_tint: Option<u32>,
     updater: Option<Updater>,
     update_snap: UpdateSnapshot,
     dismissed_update: String,
     dismissed_notice: String,
+    eye_gaze: [(f32, f32); 2],
+    lbutton_down: bool,
+    last_click_tick: Instant,
     audio: Option<audio::AudioMeter>,
     audio_bands: audio::AudioBands,
 
@@ -365,10 +377,95 @@ impl AppState {
             island_auto_hide0: self.island_auto_hide0,
             island_auto_hide1: self.island_auto_hide1,
             hide_icons: self.hide_icons,
+            media_ascii: self.media_ascii,
+            media_tint: self.media_tint,
             dismissed_update: self.dismissed_update.clone(),
             dismissed_notice: self.dismissed_notice.clone(),
         };
         config::save(&cfg);
+    }
+
+    fn poll_desktop_click(&mut self) {
+        #[link(name = "user32")]
+        extern "system" {
+            fn GetAsyncKeyState(v_key: i32) -> i16;
+            fn WindowFromPoint(pt: POINT) -> HWND;
+            fn GetAncestor(hwnd: HWND, ga_flags: u32) -> HWND;
+        }
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_click_tick).as_secs_f32().clamp(0.0, 0.25);
+        self.last_click_tick = now;
+        presets::tick_clicks(dt);
+
+        let down = unsafe { GetAsyncKeyState(0x01) } < 0;
+        let rising = down && !self.lbutton_down;
+        self.lbutton_down = down;
+        if !rising {
+            return;
+        }
+
+        let mut pt: POINT = unsafe { zeroed() };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return;
+        }
+        let is_desktop_cls = |hwnd: HWND| -> bool {
+            if hwnd == 0 {
+                return false;
+            }
+            if hwnd == self.wallpaper_hwnd {
+                return true;
+            }
+            let mut cls = [0u16; 64];
+            let n = unsafe { GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32) };
+            if n <= 0 {
+                return false;
+            }
+            let name = String::from_utf16_lossy(&cls[..n as usize]);
+            matches!(
+                name.as_str(),
+                "Progman" | "WorkerW" | "SysListView32" | "SHELLDLL_DefView" | "TtyWallCanvasClass"
+            )
+        };
+        let hit = unsafe { WindowFromPoint(pt) };
+        let root = unsafe { GetAncestor(hit, 2) };
+        if !is_desktop_cls(hit) && !is_desktop_cls(root) {
+            return;
+        }
+
+        for (mi, m) in self.monitors.iter().enumerate().take(2) {
+            let r = m.rect_screen;
+            if pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom {
+                let hw = ((r.right - r.left) as f32 * 0.5).max(1.0);
+                let hh = ((r.bottom - r.top) as f32 * 0.5).max(1.0);
+                let cx = (r.left + r.right) as f32 * 0.5;
+                let cy = (r.top + r.bottom) as f32 * 0.5;
+                let nx = ((pt.x as f32 - cx) / hw).clamp(-1.0, 1.0);
+                let ny = ((pt.y as f32 - cy) / hh).clamp(-1.0, 1.0);
+                presets::trigger_click(mi, nx, ny);
+                self.force_redraw = true;
+                break;
+            }
+        }
+    }
+
+    fn update_eye_gaze(&mut self, mon_idx: usize, dt: f32) {
+        let Some(m) = self.monitors.get(mon_idx) else { return };
+        let mut pt: POINT = unsafe { zeroed() };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return;
+        }
+        let r = m.rect_screen;
+        let cx = (r.left + r.right) as f32 * 0.5;
+        let cy = (r.top + r.bottom) as f32 * 0.5;
+        let hw = ((r.right - r.left) as f32 * 0.5).max(1.0);
+        let hh = ((r.bottom - r.top) as f32 * 0.5).max(1.0);
+        let tx = ((pt.x as f32 - cx) / hw).clamp(-1.0, 1.0);
+        let ty = ((pt.y as f32 - cy) / hh).clamp(-1.0, 1.0);
+        let k = 1.0 - (-dt * 12.0).exp();
+        let g = &mut self.eye_gaze[mon_idx.min(1)];
+        g.0 += (tx - g.0) * k;
+        g.1 += (ty - g.1) * k;
+        presets::set_cursor(g.0, g.1);
     }
 
     fn refresh_scripts(&mut self) {
@@ -520,7 +617,15 @@ impl AppState {
             if let Ok(mut b1) = self.buf1.lock() {
                 b1.reset_for_new_script(cols as usize, rows as usize);
             }
-            self.native1 = presets::index_of(&path).map(|i| (i, Instant::now(), 0.0));
+            self.native1 = if let Some(i) = presets::index_of(&path) {
+                Some((NativeSource::Preset(i), Instant::now(), 0.0))
+            } else if media::is_media_file(&path) {
+                media::invalidate(&path);
+                let _ = media::get_or_load(&path);
+                Some((NativeSource::Media(path.clone()), Instant::now(), 0.0))
+            } else {
+                None
+            };
             if self.native1.is_some() {
                 self.loop1.disable();
             } else {
@@ -559,7 +664,15 @@ impl AppState {
             if let Ok(mut b0) = self.buf0.lock() {
                 b0.reset_for_new_script(cols as usize, rows as usize);
             }
-            self.native0 = presets::index_of(&path).map(|i| (i, Instant::now(), 0.0));
+            self.native0 = if let Some(i) = presets::index_of(&path) {
+                Some((NativeSource::Preset(i), Instant::now(), 0.0))
+            } else if media::is_media_file(&path) {
+                media::invalidate(&path);
+                let _ = media::get_or_load(&path);
+                Some((NativeSource::Media(path.clone()), Instant::now(), 0.0))
+            } else {
+                None
+            };
             if self.native0.is_some() {
                 self.loop0.disable();
             } else {
@@ -808,12 +921,14 @@ impl AppState {
                 }
             }
         }
-        let bars = |n: Option<(usize, Instant, f32)>| n.is_some_and(|(i, _, _)| matches!(presets::PRESETS[i].0, "bars" | "wave"));
-        let reactive = |n: Option<(usize, Instant, f32)>| {
-            n.is_some_and(|(i, _, _)| presets::is_audio_reactive_preset(presets::PRESETS[i].0))
+        let bars = |n: Option<&(NativeSource, Instant, f32)>| {
+            n.is_some_and(|(src, _, _)| matches!(src, NativeSource::Preset(i) if matches!(presets::PRESETS[*i].0, "bars" | "wave")))
         };
-        let need_bars = (run_gen0 && bars(self.native0)) || (run_gen1 && bars(self.native1));
-        let need_reactive = self.audio_react && ((run_gen0 && reactive(self.native0)) || (run_gen1 && reactive(self.native1)));
+        let reactive = |n: Option<&(NativeSource, Instant, f32)>| {
+            n.is_some_and(|(src, _, _)| matches!(src, NativeSource::Preset(i) if presets::is_audio_reactive_preset(presets::PRESETS[*i].0)))
+        };
+        let need_bars = (run_gen0 && bars(self.native0.as_ref())) || (run_gen1 && bars(self.native1.as_ref()));
+        let need_reactive = self.audio_react && ((run_gen0 && reactive(self.native0.as_ref())) || (run_gen1 && reactive(self.native1.as_ref())));
         let isl0_vis = self.island_visible0();
         let isl1_vis = self.island_visible1();
         let eff_ic0 = self.eff_island_content(self.island_content0);
@@ -833,23 +948,88 @@ impl AppState {
             self.audio_bands = audio::AudioBands::default();
             presets::set_audio_react(self.audio_react, 0.0);
         }
+        self.poll_desktop_click();
         if run_gen0 {
-            if let Some((i, st, phase)) = &mut self.native0 {
+            let step0 = if let Some((src, st, phase)) = &mut self.native0 {
                 let dt = now.duration_since(*st).as_secs_f32().clamp(0.0, 0.1);
                 *st = now;
                 *phase += dt * self.anim_speed;
-                if let Ok(mut b0) = self.buf0.lock() {
-                    presets::render(*i, &mut b0, *phase);
+                Some((src.clone(), *phase, dt))
+            } else {
+                None
+            };
+            if let Some((src, ph, dt)) = step0 {
+                presets::set_active_monitor(0);
+                match src {
+                    NativeSource::Preset(pi) => {
+                        if matches!(presets::PRESETS[pi].0, "eye" | "crimsoneye") {
+                            self.update_eye_gaze(0, dt);
+                        }
+                        if let Ok(mut b0) = self.buf0.lock() {
+                            presets::render(pi, &mut b0, ph);
+                        }
+                    }
+                    NativeSource::Media(ref path) => {
+                        if let Some(m) = media::get_or_load(path) {
+                            let (cx, cy, cp, ct) = presets::click_state(0);
+                            if let Ok(mut b0) = self.buf0.lock() {
+                                media::render_to_buffer(
+                                    &m,
+                                    &mut b0,
+                                    ph,
+                                    self.media_ascii,
+                                    presets::bg_color_pack(),
+                                    self.media_tint,
+                                    cx,
+                                    cy,
+                                    cp,
+                                    ct,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
         if run_gen1 {
-            if let Some((i, st, phase)) = &mut self.native1 {
+            let step1 = if let Some((src, st, phase)) = &mut self.native1 {
                 let dt = now.duration_since(*st).as_secs_f32().clamp(0.0, 0.1);
                 *st = now;
                 *phase += dt * self.anim_speed;
-                if let Ok(mut b1) = self.buf1.lock() {
-                    presets::render(*i, &mut b1, *phase);
+                Some((src.clone(), *phase, dt))
+            } else {
+                None
+            };
+            if let Some((src, ph, dt)) = step1 {
+                presets::set_active_monitor(1);
+                match src {
+                    NativeSource::Preset(pi) => {
+                        if matches!(presets::PRESETS[pi].0, "eye" | "crimsoneye") {
+                            self.update_eye_gaze(1, dt);
+                        }
+                        if let Ok(mut b1) = self.buf1.lock() {
+                            presets::render(pi, &mut b1, ph);
+                        }
+                    }
+                    NativeSource::Media(ref path) => {
+                        if let Some(m) = media::get_or_load(path) {
+                            let (cx, cy, cp, ct) = presets::click_state(1);
+                            if let Ok(mut b1) = self.buf1.lock() {
+                                media::render_to_buffer(
+                                    &m,
+                                    &mut b1,
+                                    ph,
+                                    self.media_ascii,
+                                    presets::bg_color_pack(),
+                                    self.media_tint,
+                                    cx,
+                                    cy,
+                                    cp,
+                                    ct,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1325,7 +1505,7 @@ impl AppState {
                 let is_featured = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "canal_breeze.bat" | "lofi_rain_room.bat" | "flower.bat"));
+                    .is_some_and(|n| matches!(n.to_ascii_lowercase().as_str(), "canal_breeze.bat" | "lofi_rain_room.bat"));
                 if !is_featured && path.is_file() {
                     let fallback = presets::path_for(0);
                     if self.script_mon0.as_ref() == Some(&path) {
@@ -1334,6 +1514,7 @@ impl AppState {
                     if self.script_mon1.as_ref() == Some(&path) {
                         self.launch_script_on_monitor(1, fallback);
                     }
+                    media::invalidate(&path);
                     let _ = std::fs::remove_file(&path);
                     self.refresh_scripts();
                     self.panel.clear_thumbs();
@@ -1341,9 +1522,9 @@ impl AppState {
                     self.invalidate_panel();
                 }
             }
-            PanelCommand::ImportBat => {
+            PanelCommand::ImportBat | PanelCommand::ImportMedia => {
                 if let Some(path) =
-                    tray::pick_and_import_bat(self.controller_hwnd, &self.wallpapers_dir, self.lang)
+                    tray::pick_and_import_wallpaper(self.controller_hwnd, &self.wallpapers_dir, self.lang)
                 {
                     self.refresh_scripts();
                     let target_mon = if self.second_mode == SecondMonitorMode::Independent {
@@ -1355,6 +1536,20 @@ impl AppState {
                     self.launch_script_on_monitor(target_mon, path);
                     self.save_config();
                 }
+            }
+            PanelCommand::SetMediaAscii(ascii) => {
+                self.media_ascii = ascii;
+                self.force_redraw = true;
+                self.save_config();
+                self.invalidate_panel();
+            }
+            PanelCommand::SetMediaTint(c) => {
+                self.media_tint = c;
+                if c.is_none() {
+                    self.panel.resync_picker();
+                }
+                self.force_redraw = true;
+                self.colors_changed(!self.panel.dragging());
             }
             PanelCommand::SetSecondMonitor(m) => {
                 self.set_second_monitor_mode(m);
@@ -1797,6 +1992,8 @@ impl AppState {
                     self.clock_12h = d.clock_12h;
                     self.globe_city = d.globe_city;
                     self.island_smart = d.island_smart;
+                    self.media_ascii = d.media_ascii;
+                    self.media_tint = d.media_tint;
                     self.dismissed_update = d.dismissed_update;
                     self.dismissed_notice = d.dismissed_notice;
                     presets::set_clock_opts(self.clock_seconds, self.clock_12h);
@@ -1828,6 +2025,13 @@ impl AppState {
             PanelCommand::CheckUpdates => {
                 if let Some(u) = &self.updater {
                     u.check_now();
+                    self.update_snap = u.snapshot();
+                    self.invalidate_panel();
+                }
+            }
+            PanelCommand::InstallUpdate => {
+                if let Some(u) = &self.updater {
+                    u.start_install();
                     self.update_snap = u.snapshot();
                     self.invalidate_panel();
                 }
@@ -1967,6 +2171,7 @@ unsafe extern "system" fn controller_wnd_proc(
                     if p.extension()
                         .and_then(|e| e.to_str())
                         .is_some_and(|e| e.eq_ignore_ascii_case("bat"))
+                        || media::is_media_file(&p)
                     {
                         if let Some(fname) = p.file_name() {
                             let dest = dir.join(fname);
@@ -2050,6 +2255,8 @@ unsafe extern "system" fn controller_wnd_proc(
                             island_auto_hide1: app.island_auto_hide1,
                             lyrics_offset: app.lyrics.offset(),
                             hide_icons: app.hide_icons,
+                            media_ascii: app.media_ascii,
+                            media_tint: app.media_tint,
                             update: &app.update_snap,
                             dismissed_update: &app.dismissed_update,
                             dismissed_notice: &app.dismissed_notice,
@@ -2122,14 +2329,14 @@ unsafe extern "system" fn controller_wnd_proc(
             });
             if let Some(c) = cmd {
                 match c {
-                    PanelCommand::ImportBat => {
+                    PanelCommand::ImportBat | PanelCommand::ImportMedia => {
                         let dir_lang = APP.with(|cell| {
                             cell.try_borrow()
                                 .ok()
                                 .and_then(|g| g.as_ref().map(|a| (a.wallpapers_dir.clone(), a.lang)))
                         });
                         if let Some((dir, lang)) = dir_lang {
-                            if let Some(path) = tray::pick_and_import_bat(hwnd, &dir, lang) {
+                            if let Some(path) = tray::pick_and_import_wallpaper(hwnd, &dir, lang) {
                                 APP.with(|cell| {
                                     if let Ok(mut guard) = cell.try_borrow_mut() {
                                         if let Some(app) = guard.as_mut() {
@@ -2242,6 +2449,10 @@ unsafe extern "system" fn controller_wnd_proc(
             0
         }
         x if x == WM_APP_UPDATE => {
+            if wparam == WPARAM_UPDATE_RESTART {
+                DestroyWindow(hwnd);
+                return 0;
+            }
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
@@ -2483,12 +2694,8 @@ fn trim_ram() {
 }
 
 fn pick_initial_script(scripts: &[PathBuf]) -> Option<PathBuf> {
-    if let Some(flower) = scripts.iter().find(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("flower.bat"))
-    }) {
-        return Some(flower.clone());
+    if let Some(pi) = presets::index_of_id("creation") {
+        return Some(presets::path_for(pi));
     }
     scripts.first().cloned()
 }
@@ -2722,10 +2929,15 @@ fn main() {
             track_progress: None,
             vsync: None,
             hide_icons: saved_cfg.hide_icons,
+            media_ascii: saved_cfg.media_ascii,
+            media_tint: saved_cfg.media_tint,
             updater: None,
             update_snap: UpdateSnapshot::default(),
             dismissed_update: saved_cfg.dismissed_update.clone(),
             dismissed_notice: saved_cfg.dismissed_notice.clone(),
+            eye_gaze: [(0.0, 0.0); 2],
+            lbutton_down: false,
+            last_click_tick: Instant::now(),
             audio: None,
             audio_bands: audio::AudioBands::default(),
             user_paused: false,

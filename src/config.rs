@@ -71,6 +71,8 @@ pub struct AppConfig {
     pub island_auto_hide0: bool,
     pub island_auto_hide1: bool,
     pub hide_icons: bool,
+    pub media_ascii: bool,
+    pub media_tint: Option<u32>,
     pub dismissed_update: String,
     pub dismissed_notice: String,
 }
@@ -116,6 +118,8 @@ impl Default for AppConfig {
             island_auto_hide0: false,
             island_auto_hide1: false,
             hide_icons: false,
+            media_ascii: false,
+            media_tint: None,
             dismissed_update: String::new(),
             dismissed_notice: String::new(),
         }
@@ -349,6 +353,8 @@ pub fn load() -> AppConfig {
                 }
             }
             "hide_icons" => cfg.hide_icons = v == "1",
+            "media_ascii" => cfg.media_ascii = v == "1",
+            "media_tint" => cfg.media_tint = u32::from_str_radix(v, 16).ok(),
             "dismissed_update" => cfg.dismissed_update = v.to_string(),
             "dismissed_notice" => cfg.dismissed_notice = v.to_string(),
             "sleep" => {
@@ -433,6 +439,12 @@ pub fn save(cfg: &AppConfig) {
         cfg.island_auto_hide0 as u8,
         cfg.island_auto_hide1 as u8,
     ));
+    if cfg.media_ascii {
+        body.push_str("media_ascii=1\n");
+    }
+    if let Some(c) = cfg.media_tint {
+        body.push_str(&format!("media_tint={:06x}\n", c));
+    }
     if !cfg.dismissed_update.is_empty() {
         body.push_str(&format!("dismissed_update={}\n", cfg.dismissed_update));
     }

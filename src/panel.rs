@@ -24,7 +24,7 @@ use crate::renderer::{DisplayMode, FontPreset, IslandContent, IslandSize, Island
 use crate::taskbar_fx::TaskbarStyle;
 use crate::terminal::{Cell, rgb};
 use crate::tray;
-use crate::updates::{CheckStatus, CURRENT_VERSION, REPO_URL, UpdateSnapshot};
+use crate::updates::{CheckStatus, CURRENT_VERSION, InstallState, REPO_URL, UpdateSnapshot};
 
 #[derive(Clone)]
 pub enum PanelCommand {
@@ -41,6 +41,9 @@ pub enum PanelCommand {
     AnimSpeedStep(f32),
     ToggleAudioReact,
     SetAutoRotate(u32),
+    ImportMedia,
+    SetMediaAscii(bool),
+    SetMediaTint(Option<u32>),
     ToggleClockSeconds,
     ToggleClock12h,
     GlobeCityStep(i32),
@@ -69,6 +72,7 @@ pub enum PanelCommand {
     OpenFolder,
     OpenLog,
     CheckUpdates,
+    InstallUpdate,
     OpenUrl(String),
     DismissUpdate(String),
     DismissNotice(String),
@@ -117,6 +121,8 @@ pub struct PanelView<'a> {
     pub island_auto_hide1: bool,
     pub lyrics_offset: Option<f32>,
     pub hide_icons: bool,
+    pub media_ascii: bool,
+    pub media_tint: Option<u32>,
     pub paused: bool,
     pub autostart: bool,
     pub update: &'a UpdateSnapshot,
@@ -137,7 +143,6 @@ const THUMB_T: f32 = 6.0;
 
 const FEATURED_BATS: &[(&str, &str, &str)] = &[
     ("canal_breeze.bat", "уютный канал и ива", "cozy canal & willow"),
-    ("flower.bat", "3d роза", "3d rose"),
     ("lofi_rain_room.bat", "лофай-комната в дождь", "lofi rain room"),
 ];
 
@@ -162,6 +167,7 @@ const PICKER_INK: u8 = 0;
 const PICKER_BG: u8 = 1;
 const PICKER_DESK: u8 = 2;
 const PICKER_LYRIC: u8 = 3;
+const PICKER_MEDIA_TINT: u8 = 4;
 pub const DEFAULT_DESK: u32 = 0x0A0C10;
 pub const DEFAULT_LYRIC_GLOW: u32 = 0xFF_FF_FF;
 
@@ -287,7 +293,7 @@ fn cell_rgb(c: &Cell) -> [f32; 3] {
     let k = match c.ch {
         ' ' => 0.0,
         '░' => 0.25,
-        '▒' => 0.5,
+        '▒' | '▀' | '▄' => 0.5,
         '▓' => 0.75,
         '█' => 1.0,
         '.' | '·' | ',' | '-' | ':' => 0.3,
@@ -372,32 +378,7 @@ fn featured_thumb_source(fi: usize, t: f32, animated: bool) -> Vec<[f32; 3]> {
             }
             px
         }
-        _ => {
-            let mut px = vec![[12.0, 12.0, 15.0]; TW * TH];
-            let rot = t * 0.55;
-            for y in 0..TH {
-                for x in 0..TW {
-                    let ux = (x as f32 - TW as f32 * 0.5) / (TH as f32 * 0.44);
-                    let uy = (y as f32 - TH as f32 * 0.52) / (TH as f32 * 0.44);
-                    let r = ux.hypot(uy);
-                    if r > 0.98 {
-                        continue;
-                    }
-                    let ang = uy.atan2(ux) + rot;
-                    let swirl = (r * 7.5 - ang * 2.0).sin() * 0.5 + 0.5;
-                    let cup = ((1.0 - r).max(0.0)).powf(0.55);
-                    let petal = (0.35 + 0.65 * swirl) * cup * (0.7 + 0.3 * (ang * 5.0 + r * 4.0).cos());
-                    if petal > 0.14 {
-                        let lum = ((petal - 0.14) / 0.86).clamp(0.0, 1.0);
-                        let p = &mut px[y * TW + x];
-                        p[0] = 48.0 + 207.0 * lum;
-                        p[1] = 10.0 + 135.0 * lum * lum;
-                        p[2] = 28.0 + 165.0 * lum.powf(1.3);
-                    }
-                }
-            }
-            px
-        }
+        _ => rgb_thumb_source(LOFI_THUMB),
     }
 }
 
@@ -581,7 +562,8 @@ impl ControlPanel {
     }
 
     pub fn clear_thumb(&mut self, i: usize) {
-        if let Some(t) = self.thumbs.get_mut(FEATURED_BATS.len() + i) {
+        let slot = if i < 4 { i } else { i + FEATURED_BATS.len() };
+        if let Some(t) = self.thumbs.get_mut(slot) {
             *t = None;
         }
     }
@@ -623,6 +605,7 @@ impl ControlPanel {
             PICKER_BG => PanelCommand::SetBg(Some(c)),
             PICKER_DESK => PanelCommand::SetDesk(Some(c)),
             PICKER_LYRIC => PanelCommand::SetLyricGlowColor(Some(c)),
+            PICKER_MEDIA_TINT => PanelCommand::SetMediaTint(Some(c)),
             _ => PanelCommand::SetInk(p.preset, Some(c)),
         })
     }
@@ -983,6 +966,7 @@ impl ControlPanel {
             PICKER_BG => PanelCommand::SetBg(None),
             PICKER_DESK => PanelCommand::SetDesk(None),
             PICKER_LYRIC => PanelCommand::SetLyricGlowColor(None),
+            PICKER_MEDIA_TINT => PanelCommand::SetMediaTint(None),
             _ => PanelCommand::SetInk(preset, None),
         };
         let dim = current == default;
@@ -1189,21 +1173,63 @@ impl ControlPanel {
         f_small: HFONT,
     ) -> i32 {
         let en = v.lang == Lang::En;
-        let mut items: Vec<(&str, String, String, u32, PanelCommand)> = Vec::new();
+        let mut items: Vec<(&str, String, Option<PanelCommand>, u32, Option<PanelCommand>)> = Vec::new();
         if let Some((tag, url)) = v.update.available_update() {
-            if v.dismissed_update != tag {
-                let lbl = if en {
-                    format!("update {} available · download ↗", tag)
-                } else {
-                    format!("доступно обновление {} · скачать ↗", tag)
+            let busy = matches!(v.update.install_state, InstallState::Downloading(_) | InstallState::Installing);
+            if v.dismissed_update != tag || busy {
+                let (lbl, click_cmd, dismiss) = match v.update.install_state {
+                    InstallState::Downloading(pct) => (
+                        if en {
+                            format!("updating to {}... {}%", tag, pct)
+                        } else {
+                            format!("обновление до {}... {}%", tag, pct)
+                        },
+                        None,
+                        None,
+                    ),
+                    InstallState::Installing => (
+                        if en {
+                            "installing & restarting...".to_string()
+                        } else {
+                            "установка и перезапуск...".to_string()
+                        },
+                        None,
+                        None,
+                    ),
+                    InstallState::Failed => (
+                        if en {
+                            format!("auto-update failed · open github ↗")
+                        } else {
+                            format!("ошибка обновления · открыть github ↗")
+                        },
+                        Some(PanelCommand::OpenUrl(url.to_string())),
+                        Some(PanelCommand::DismissUpdate(tag.to_string())),
+                    ),
+                    InstallState::Idle => {
+                        if v.update.can_one_click_install() {
+                            (
+                                if en {
+                                    format!("update {} available · update now", tag)
+                                } else {
+                                    format!("доступно обновление {} · обновить", tag)
+                                },
+                                Some(PanelCommand::InstallUpdate),
+                                Some(PanelCommand::DismissUpdate(tag.to_string())),
+                            )
+                        } else {
+                            (
+                                if en {
+                                    format!("update {} available · download ↗", tag)
+                                } else {
+                                    format!("доступно обновление {} · скачать ↗", tag)
+                                },
+                                Some(PanelCommand::OpenUrl(url.to_string())),
+                                Some(PanelCommand::DismissUpdate(tag.to_string())),
+                            )
+                        }
+                    }
                 };
-                items.push((
-                    "upd",
-                    lbl,
-                    url.to_string(),
-                    rgb(120, 180, 255),
-                    PanelCommand::DismissUpdate(tag.to_string()),
-                ));
+                items.push(("upd", lbl, click_cmd, rgb(120, 180, 255), dismiss));
             }
         }
         if let Some(msg) = v.update.notice_text.as_deref() {
@@ -1218,17 +1244,17 @@ impl ControlPanel {
                 items.push((
                     "not",
                     lbl,
-                    url,
+                    Some(PanelCommand::OpenUrl(url)),
                     rgb(235, 195, 105),
-                    PanelCommand::DismissNotice(msg.to_string()),
+                    Some(PanelCommand::DismissNotice(msg.to_string())),
                 ));
             }
         }
         let bh = self.px(32);
-        for (tag, lbl, url, accent, dismiss_cmd) in items {
+        for (tag, lbl, click_cmd, accent, dismiss_cmd) in items {
             let rc = RECT { left: x0, top: y, right, bottom: y + bh };
             let k_open = key_of("banner_open", tag);
-            let a = self.hover_amount(k_open);
+            let a = if click_cmd.is_some() { self.hover_amount(k_open) } else { 0.0 };
             self.round(rc, self.pxf(8.0), lerp_rgb(SURFACE, HOVER_BG, a));
             self.round_stroke(rc, self.pxf(8.0), 1.0, HAIR);
             let bar = RECT {
@@ -1239,7 +1265,7 @@ impl ControlPanel {
             };
             self.round(bar, self.pxf(1.5), accent);
 
-            let close_w = self.px(26);
+            let close_w = if dismiss_cmd.is_some() { self.px(26) } else { self.px(8) };
             let close_rc = RECT { left: rc.right - close_w, ..rc };
             let body_rc = RECT {
                 left: rc.left + self.px(16),
@@ -1247,12 +1273,16 @@ impl ControlPanel {
                 ..rc
             };
             text(dc, body_rc, &lbl, TEXT, f_small, DT_LEFT);
-            self.hit(body_rc, k_open, PanelCommand::OpenUrl(url));
+            if let Some(cmd) = click_cmd {
+                self.hit(body_rc, k_open, cmd);
+            }
 
-            let k_x = key_of("banner_x", tag);
-            let col_x = lerp_rgb(MUTED, TEXT, self.hover_amount(k_x));
-            text(dc, close_rc, "×", col_x, f_small, DT_CENTER);
-            self.hit(close_rc, k_x, dismiss_cmd);
+            if let Some(d_cmd) = dismiss_cmd {
+                let k_x = key_of("banner_x", tag);
+                let col_x = lerp_rgb(MUTED, TEXT, self.hover_amount(k_x));
+                text(dc, close_rc, "×", col_x, f_small, DT_CENTER);
+                self.hit(close_rc, k_x, d_cmd);
+            }
             y += bh + self.px(8);
         }
         y
@@ -1299,6 +1329,7 @@ impl ControlPanel {
             })
         };
 
+        let split_at = 4usize.min(PRESETS.len());
         let total_cards = FEATURED_BATS.len() + PRESETS.len();
         let cols = 3;
         let gx = self.px(16);
@@ -1317,13 +1348,15 @@ impl ControlPanel {
             let (c, r) = (idx as i32 % cols, idx as i32 / cols);
             let tx = x0 + c * (tw + gx);
             let ty = y + r * (th + lbl_h + gy);
-            let (path, label_text, key) = if idx < FEATURED_BATS.len() {
-                let (file, title_ru, title_en) = FEATURED_BATS[idx];
+            let is_bat = idx >= split_at && idx < split_at + FEATURED_BATS.len();
+            let (path, label_text, key, fi_or_pi) = if is_bat {
+                let fi = idx - split_at;
+                let (file, title_ru, title_en) = FEATURED_BATS[fi];
                 let title = if en { title_en } else { title_ru };
-                (featured_bat_path(v.scripts, file), title.to_string(), key_of("card", file))
+                (featured_bat_path(v.scripts, file), title.to_string(), key_of("card", file), fi)
             } else {
-                let pi = idx - FEATURED_BATS.len();
-                (presets::path_for(pi), presets::name(pi, v.lang).to_lowercase(), key_of("card", PRESETS[pi].0))
+                let pi = if idx < split_at { idx } else { idx - FEATURED_BATS.len() };
+                (presets::path_for(pi), presets::name(pi, v.lang).to_lowercase(), key_of("card", PRESETS[pi].0), pi)
             };
             let a = self.hover_amount(key);
             let act = is_active(&path);
@@ -1331,19 +1364,19 @@ impl ControlPanel {
             if intersect(&thumb, &self.clip).is_some() {
                 if self.hover_key == Some(key) {
                     hover_preset = true;
-                    let src = if idx < FEATURED_BATS.len() {
-                        featured_thumb_source(idx, self.live_t, true)
+                    let src = if is_bat {
+                        featured_thumb_source(fi_or_pi, self.live_t, true)
                     } else {
-                        thumb_source(idx - FEATURED_BATS.len(), self.live_t)
+                        thumb_source(fi_or_pi, self.live_t)
                     };
                     let live = upscale(&src, tw, th, radius);
                     self.blit(tx, ty, tw, th, &live);
                 } else {
                     if self.thumbs[idx].is_none() {
-                        let src = if idx < FEATURED_BATS.len() {
-                            featured_thumb_source(idx, THUMB_T, false)
+                        let src = if is_bat {
+                            featured_thumb_source(fi_or_pi, THUMB_T, false)
                         } else {
-                            thumb_source(idx - FEATURED_BATS.len(), THUMB_T)
+                            thumb_source(fi_or_pi, THUMB_T)
                         };
                         self.thumbs[idx] = Some(upscale(&src, tw, th, radius));
                     }
@@ -1367,6 +1400,23 @@ impl ControlPanel {
         let rows = (total_cards as i32 + cols - 1) / cols;
         y += rows * (th + lbl_h + gy) + self.px(4);
 
+        let imp_h = self.px(36);
+        let imp_rc = RECT { left: x0 - self.px(6), top: y, right: x0 + cw + self.px(6), bottom: y + imp_h };
+        let imp_key = key_of("lib", "import_media");
+        let imp_a = self.hover_amount(imp_key);
+        self.round(imp_rc, self.pxf(9.0), lerp_rgb(SURFACE, HOVER_BG, imp_a));
+        self.round_stroke(imp_rc, self.pxf(9.0), 1.0, lerp_rgb(HAIR, MUTED, imp_a * 0.65));
+        let imp_lbl = if en {
+            "+ import image / gif / .bat"
+        } else {
+            "+ загрузить картинку / gif / .bat"
+        };
+        let drop_hint = if en { "or drop file here" } else { "или перетащи файл сюда" };
+        text(dc, RECT { left: x0 + self.px(10), right: x0 + cw - self.px(160), ..imp_rc }, imp_lbl, TEXT, f_small, DT_LEFT | DT_END_ELLIPSIS);
+        text(dc, RECT { left: x0 + cw - self.px(170), right: x0 + cw - self.px(10), ..imp_rc }, drop_hint, MUTED, f_small, DT_RIGHT | DT_END_ELLIPSIS);
+        self.hit(imp_rc, imp_key, PanelCommand::ImportMedia);
+        y += imp_h + self.px(8);
+
         let row_h = self.px(40);
         let del_w = self.px(26);
         for p in v.scripts.iter().filter(|p| !is_featured_bat(p)) {
@@ -1381,10 +1431,17 @@ impl ControlPanel {
             if a > 0.01 {
                 self.round(rc, self.pxf(10.0), lerp_rgb(BG, HOVER_BG, a));
             }
-            let label = presets::label(p, v.lang);
-            let (name, file) = match label.split_once(" (") {
-                Some((n, f)) => (n.to_lowercase(), f.trim_end_matches(')').to_string()),
-                None => (label.to_lowercase(), String::new()),
+            let is_img = crate::media::is_media_file(p);
+            let (name, badge) = if is_img {
+                let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+                (stem, ext)
+            } else {
+                let label = presets::label(p, v.lang);
+                match label.split_once(" (") {
+                    Some((n, f)) => (n.to_lowercase(), f.trim_end_matches(')').to_string()),
+                    None => (label.to_lowercase(), String::new()),
+                }
             };
             if act {
                 let d = self.px(6);
@@ -1395,7 +1452,7 @@ impl ControlPanel {
             let col = if act { TEXT } else { lerp_rgb(SOFT, TEXT, a) };
             let fname_r = del_rc.left - self.px(6);
             text(dc, RECT { left: nx, right: fname_r - self.px(130), ..rc }, &name, col, f_body, DT_LEFT | DT_END_ELLIPSIS);
-            text(dc, RECT { left: fname_r - self.px(130), right: fname_r, ..rc }, &file, MUTED, f_small, DT_RIGHT | DT_END_ELLIPSIS);
+            text(dc, RECT { left: fname_r - self.px(130), right: fname_r, ..rc }, &badge, MUTED, f_small, DT_RIGHT | DT_END_ELLIPSIS);
             let del_col = lerp_rgb(rgb(82, 85, 95), DANGER, da);
             text(dc, del_rc, "×", del_col, f_body, DT_CENTER);
             self.hit(del_rc, del_key, PanelCommand::DeleteScript(p.clone()));
@@ -1423,7 +1480,9 @@ impl ControlPanel {
         } else {
             (v.mode0, v.font0, v.sleep_mode0, v.island0, v.island_size0, v.island_style0, v.island_content0, v.island_bass0, v.island_auto_hide0)
         };
-        let active_preset = (if edit_m1 { v.active1 } else { v.active0 }).and_then(presets::index_of);
+        let active_path = if edit_m1 { v.active1 } else { v.active0 };
+        let active_preset = active_path.and_then(presets::index_of);
+        let active_media = active_path.is_some_and(crate::media::is_media_file);
         let any_island_lyrics = (v.island0 && matches!(v.island_content0, IslandContent::Lyrics | IslandContent::Combo))
             || (dual && v.island1 && matches!(v.island_content1, IslandContent::Lyrics | IslandContent::Combo));
         let show_lyric_opts = v.lyrics_on || any_island_lyrics;
@@ -1455,6 +1514,10 @@ impl ControlPanel {
         }
         if active_preset.is_some_and(|i| PRESETS[i].0 == "globe") {
             sec_wall.push(("globe_city", t("город на глобусе", "globe city").into()));
+        }
+        if active_media {
+            sec_wall.push(("media_style", t("стиль картинки / gif", "image / gif style").into()));
+            sec_wall.push(("media_tint", t("оттенок картинки", "image tint").into()));
         }
         if let Some(i) = active_preset {
             sec_wall.push(("ink", presets::color_label(i, v.lang)));
@@ -1600,6 +1663,19 @@ impl ControlPanel {
                         };
                         self.segmented(dc, ctrl, id, &opts, sm, f_small, PanelCommand::SetSleepMode);
                     }
+                    "media_style" => {
+                        let opts = if en {
+                            [("pixel art", false), ("ascii art", true)]
+                        } else {
+                            [("пиксель-арт", false), ("ascii-арт", true)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, v.media_ascii, f_small, PanelCommand::SetMediaAscii);
+                    }
+                    "media_tint" => {
+                        let cur = v.media_tint.unwrap_or(0xFFFFFF);
+                        self.color_chip(row, right, id, cur, picker_target == Some(PICKER_MEDIA_TINT), PanelCommand::TogglePicker(PICKER_MEDIA_TINT));
+                        picker_here = Some((PICKER_MEDIA_TINT, cur, 0xFFFFFF, usize::MAX));
+                    }
                     "bg" => {
                         let cur = v.bg.unwrap_or(presets::DEFAULT_BG);
                         self.color_chip(row, right, id, cur, picker_target == Some(PICKER_BG), PanelCommand::TogglePicker(PICKER_BG));
@@ -1676,13 +1752,51 @@ impl ControlPanel {
                     }
                     "autostart" => self.switch(row, right, id, v.autostart, PanelCommand::ToggleAutostart),
                     "updates" => {
-                        let (lbl, col, cmd) = if let Some((tag, url)) = v.update.available_update() {
-                            let s = if en {
-                                format!("{} available · download ↗", tag)
-                            } else {
-                                format!("{} доступен · скачать ↗", tag)
-                            };
-                            (s, rgb(120, 180, 255), PanelCommand::OpenUrl(url.to_string()))
+                        let (lbl, col, cmd_opt) = if let Some((tag, url)) = v.update.available_update() {
+                            match v.update.install_state {
+                                InstallState::Downloading(pct) => (
+                                    if en {
+                                        format!("updating... {}%", pct)
+                                    } else {
+                                        format!("обновление... {}%", pct)
+                                    },
+                                    rgb(120, 180, 255),
+                                    None,
+                                ),
+                                InstallState::Installing => (
+                                    t("перезапуск...", "restarting...").to_string(),
+                                    rgb(120, 180, 255),
+                                    None,
+                                ),
+                                InstallState::Failed => (
+                                    t("ошибка · github ↗", "failed · github ↗").to_string(),
+                                    DANGER,
+                                    Some(PanelCommand::OpenUrl(url.to_string())),
+                                ),
+                                InstallState::Idle => {
+                                    if v.update.can_one_click_install() {
+                                        (
+                                            if en {
+                                                format!("{} · update now", tag)
+                                            } else {
+                                                format!("{} · обновить", tag)
+                                            },
+                                            rgb(120, 180, 255),
+                                            Some(PanelCommand::InstallUpdate),
+                                        )
+                                    } else {
+                                        (
+                                            if en {
+                                                format!("{} · download ↗", tag)
+                                            } else {
+                                                format!("{} · скачать ↗", tag)
+                                            },
+                                            rgb(120, 180, 255),
+                                            Some(PanelCommand::OpenUrl(url.to_string())),
+                                        )
+                                    }
+                                }
+                            }
                         } else {
                             let s = match v.update.status {
                                 CheckStatus::Checking => {
@@ -1710,11 +1824,15 @@ impl ControlPanel {
                                     }
                                 }
                             };
-                            (s, SOFT, PanelCommand::CheckUpdates)
+                            (s, SOFT, Some(PanelCommand::CheckUpdates))
                         };
                         let bw = text_width(dc, &lbl, f_small).max(self.px(60));
                         let brc = RECT { left: right - bw, top: row.top, right, bottom: row.bottom };
-                        self.text_button(dc, brc, &lbl, f_small, col, cmd, DT_RIGHT);
+                        if let Some(cmd) = cmd_opt {
+                            self.text_button(dc, brc, &lbl, f_small, col, cmd, DT_RIGHT);
+                        } else {
+                            text(dc, brc, &lbl, col, f_small, DT_RIGHT);
+                        }
                     }
                     _ => {
                         let i = active_preset.unwrap_or(0);

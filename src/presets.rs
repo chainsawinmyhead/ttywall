@@ -6,46 +6,52 @@ use crate::config::Lang;
 use crate::terminal::{Cell, TerminalBuffer, rgb};
 
 pub const PRESETS: &[(&str, &str, &str, (u8, u8, u8))] = &[
-    ("donut", "Пончик", "пончика", (232, 232, 236)),
-    ("skull", "Череп", "черепа", (232, 226, 214)),
-    ("globe", "Глобус", "глобуса", (150, 205, 255)),
-    ("cube", "Куб", "куба", (232, 232, 236)),
-    ("pipes", "Трубы", "труб", (210, 214, 222)),
-    ("matrix", "Матрица", "матрицы", (40, 240, 90)),
-    ("bars", "Эквалайзер", "эквалайзера", (232, 232, 236)),
-    ("aurora", "Северное сияние", "сияния", (40, 240, 140)),
-    ("snow", "Снегопад", "снега", (235, 240, 255)),
-    ("stars", "Звёзды", "звёзд", (230, 235, 255)),
+    ("creation", "Сотворение", "искры", (255, 205, 128)),
+    ("crimsoneye", "Алый глаз", "радужки", (225, 28, 44)),
+    ("eye", "Глаз", "капилляров", (230, 52, 62)),
+    ("fogwalk", "Туманное поле", "тумана", (174, 176, 180)),
+    ("blackhole", "Чёрная дыра", "диска", (255, 165, 85)),
     ("galaxy", "Галактика", "галактики", (110, 80, 230)),
-    ("radar", "Радар", "радара", (100, 255, 150)),
-    ("clock", "Часы", "часов", (150, 190, 255)),
+    ("aurora", "Северное сияние", "сияния", (40, 240, 140)),
+    ("stars", "Звёзды", "звёзд", (230, 235, 255)),
     ("fire", "Огонь", "огня", (255, 115, 45)),
     ("lava", "Лава-лампа", "лавы", (255, 85, 155)),
     ("aquarium", "Аквариум", "воды", (85, 225, 255)),
-    ("blackhole", "Чёрная дыра", "диска", (255, 165, 85)),
+    ("snow", "Снегопад", "снега", (235, 240, 255)),
+    ("bars", "Эквалайзер", "эквалайзера", (232, 232, 236)),
     ("wave", "Осциллограф", "волны", (95, 235, 195)),
+    ("matrix", "Матрица", "матрицы", (40, 240, 90)),
+    ("pipes", "Трубы", "труб", (210, 214, 222)),
+    ("globe", "Глобус", "глобуса", (150, 205, 255)),
+    ("donut", "Пончик", "пончика", (232, 232, 236)),
+    ("cube", "Куб", "куба", (232, 232, 236)),
+    ("radar", "Радар", "радара", (100, 255, 150)),
+    ("clock", "Часы", "часов", (150, 190, 255)),
     ("sysmon", "Системный монитор", "монитора", (120, 210, 255)),
 ];
 
 const PRESETS_EN: &[(&str, &str)] = &[
-    ("Donut", "donut"),
-    ("Skull", "skull"),
-    ("Globe", "globe"),
-    ("Cube", "cube"),
-    ("Pipes", "pipes"),
-    ("Matrix", "matrix"),
-    ("Equalizer", "equalizer"),
-    ("Aurora", "aurora"),
-    ("Snowfall", "snow"),
-    ("Stars", "stars"),
+    ("Creation of Adam", "spark"),
+    ("Crimson Eye", "iris"),
+    ("Watching Eye", "veins"),
+    ("Gray Field", "fog"),
+    ("Black Hole", "disk"),
     ("Galaxy", "galaxy"),
-    ("Radar", "radar"),
-    ("Clock", "clock"),
+    ("Aurora", "aurora"),
+    ("Stars", "stars"),
     ("Campfire", "fire"),
     ("Lava Lamp", "lava"),
     ("Aquarium", "water"),
-    ("Black Hole", "disk"),
+    ("Snowfall", "snow"),
+    ("Equalizer", "equalizer"),
     ("Audio Wave", "wave"),
+    ("Matrix", "matrix"),
+    ("Pipes", "pipes"),
+    ("Globe", "globe"),
+    ("Donut", "donut"),
+    ("Cube", "cube"),
+    ("Radar", "radar"),
+    ("Clock", "clock"),
     ("System Monitor", "hud"),
 ];
 
@@ -68,7 +74,10 @@ pub fn globe_city_name(idx: u8, lang: Lang) -> &'static str {
 }
 
 pub fn is_audio_reactive_preset(id: &str) -> bool {
-    matches!(id, "bars" | "wave" | "fire" | "lava" | "blackhole" | "galaxy" | "aurora" | "stars")
+    matches!(
+        id,
+        "bars" | "wave" | "fire" | "lava" | "blackhole" | "galaxy" | "aurora" | "stars" | "eye" | "crimsoneye" | "creation"
+    )
 }
 
 const N: usize = PRESETS.len();
@@ -85,8 +94,62 @@ static AUDIO_REACT: AtomicBool = AtomicBool::new(true);
 static CLOCK_SECONDS: AtomicBool = AtomicBool::new(false);
 static CLOCK_12H: AtomicBool = AtomicBool::new(false);
 static GLOBE_CITY: AtomicU8 = AtomicU8::new(0);
+static CURSOR_X: AtomicU32 = AtomicU32::new(0);
+static CURSOR_Y: AtomicU32 = AtomicU32::new(0);
+static CURSOR_SET: AtomicBool = AtomicBool::new(false);
+static ACTIVE_MON: AtomicU8 = AtomicU8::new(0);
+static CLICK_X: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static CLICK_Y: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static CLICK_PULSE: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static CLICK_T: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 
 pub const DEFAULT_BG: u32 = 0x0C0C0E;
+
+pub fn bg_color_pack() -> u32 {
+    match BG.load(Ordering::Relaxed) {
+        NONE => 0x040405,
+        c => c,
+    }
+}
+
+pub fn set_active_monitor(mon: usize) {
+    ACTIVE_MON.store(mon.min(1) as u8, Ordering::Relaxed);
+}
+
+pub fn trigger_click(mon: usize, nx: f32, ny: f32) {
+    let m = mon.min(1);
+    CLICK_X[m].store(nx.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
+    CLICK_Y[m].store(ny.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
+    CLICK_PULSE[m].store(1.0f32.to_bits(), Ordering::Relaxed);
+    CLICK_T[m].store(0.0f32.to_bits(), Ordering::Relaxed);
+}
+
+pub fn tick_clicks(dt: f32) {
+    let dt = dt.clamp(0.0, 0.25);
+    for m in 0..2 {
+        let pulse = f32::from_bits(CLICK_PULSE[m].load(Ordering::Relaxed));
+        if pulse > 0.0 {
+            let next_p = (pulse - dt * 1.15).max(0.0);
+            CLICK_PULSE[m].store(next_p.to_bits(), Ordering::Relaxed);
+            let t = f32::from_bits(CLICK_T[m].load(Ordering::Relaxed)) + dt;
+            CLICK_T[m].store(t.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+pub fn click_state(mon: usize) -> (f32, f32, f32, f32) {
+    let m = mon.min(1);
+    let pulse = f32::from_bits(CLICK_PULSE[m].load(Ordering::Relaxed)).clamp(0.0, 1.0);
+    if pulse <= 0.001 {
+        return (0.0, 0.0, 0.0, 99.0);
+    }
+    (
+        f32::from_bits(CLICK_X[m].load(Ordering::Relaxed)),
+        f32::from_bits(CLICK_Y[m].load(Ordering::Relaxed)),
+        pulse,
+        f32::from_bits(CLICK_T[m].load(Ordering::Relaxed)),
+    )
+}
 
 pub fn path_for(i: usize) -> PathBuf {
     PathBuf::from(format!("{}{}", PREFIX, PRESETS[i].0))
@@ -168,6 +231,12 @@ pub fn set_globe_city(city: u8) {
     GLOBE_CITY.store(city.min((GLOBE_CITIES.len() - 1) as u8), Ordering::Relaxed);
 }
 
+pub fn set_cursor(nx: f32, ny: f32) {
+    CURSOR_X.store(nx.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
+    CURSOR_Y.store(ny.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
+    CURSOR_SET.store(true, Ordering::Relaxed);
+}
+
 pub struct Ctx {
     pub t: f32,
     pub cols: f32,
@@ -177,6 +246,12 @@ pub struct Ctx {
     pub utc_h: f32,
     pub tz_lon: f32,
     pub bass: f32,
+    pub cursor_x: f32,
+    pub cursor_y: f32,
+    pub click_x: f32,
+    pub click_y: f32,
+    pub click_pulse: f32,
+    pub click_t: f32,
     pub clock_sec: bool,
     pub clock_12h: bool,
     pub globe_city: u8,
@@ -220,6 +295,15 @@ pub fn fill(i: usize, cols: usize, rows: usize, t: f32, out: &mut Vec<Cell>) {
     } else {
         0.0
     };
+    let (cursor_x, cursor_y) = if CURSOR_SET.load(Ordering::Relaxed) {
+        (
+            f32::from_bits(CURSOR_X.load(Ordering::Relaxed)).clamp(-1.0, 1.0),
+            f32::from_bits(CURSOR_Y.load(Ordering::Relaxed)).clamp(-1.0, 1.0),
+        )
+    } else {
+        (0.28, 0.14)
+    };
+    let (click_x, click_y, click_pulse, click_t) = click_state(ACTIVE_MON.load(Ordering::Relaxed) as usize);
     let ctx = Ctx {
         t,
         cols: cols as f32,
@@ -229,6 +313,12 @@ pub fn fill(i: usize, cols: usize, rows: usize, t: f32, out: &mut Vec<Cell>) {
         utc_h,
         tz_lon,
         bass,
+        cursor_x,
+        cursor_y,
+        click_x,
+        click_y,
+        click_pulse,
+        click_t,
         clock_sec: CLOCK_SECONDS.load(Ordering::Relaxed),
         clock_12h: CLOCK_12H.load(Ordering::Relaxed),
         globe_city: GLOBE_CITY.load(Ordering::Relaxed),
@@ -241,6 +331,22 @@ pub fn fill(i: usize, cols: usize, rows: usize, t: f32, out: &mut Vec<Cell>) {
     }
     if PRESETS[i].0 == "sysmon" {
         sysmon(cols, rows, &ctx, out);
+        return;
+    }
+    if PRESETS[i].0 == "fogwalk" {
+        fogwalk(cols, rows, &ctx, out);
+        return;
+    }
+    if PRESETS[i].0 == "eye" {
+        watching_eye_frame(cols, rows, &ctx, out);
+        return;
+    }
+    if PRESETS[i].0 == "crimsoneye" {
+        crimson_eye_frame(cols, rows, &ctx, out);
+        return;
+    }
+    if PRESETS[i].0 == "creation" {
+        creation_frame(cols, rows, &ctx, out);
         return;
     }
     for y in 0..rows {
@@ -372,7 +478,22 @@ pub fn sample(i: usize, x: f32, y: f32, c: &Ctx) -> Cell {
         "matrix" => {
             let xi = x as i32;
             let bg = bgo((0.0, 0.02, 0.01));
-            if hash(xi, 0, 5) < 0.25 {
+            const GLYPHS: &[char] = &[
+                '0', '1', '2', '5', '7', 'Z', 'X', 'K', '#', '$', '%', '&', '*', '+', '=', '<', '>', ':', '|', '¦',
+                'Ξ', 'ψ', 'λ', 'Ж', 'Ф', 'Я',
+            ];
+            let mut ring_boost = 0.0f32;
+            if c.click_pulse > 0.01 && c.click_t < 1.1 {
+                let cx_c = (c.click_x * 0.5 + 0.5) * w;
+                let cy_c = (c.click_y * 0.5 + 0.5) * h;
+                let aspect_c = (w / (h * 2.0).max(1.0)).max(0.5);
+                let dx = ((x - cx_c) / w.max(1.0)) * aspect_c;
+                let dy = (y - cy_c) / h.max(1.0);
+                let dist = dx.hypot(dy);
+                let r_wave = c.click_t * 1.15;
+                ring_boost = (-((dist - r_wave) / 0.05).powi(2)).exp() * c.click_pulse;
+            }
+            if hash(xi, 0, 5) < 0.25 && ring_boost < 0.18 {
                 return cell(' ', bg, bg);
             }
             let speed = 7.0 + hash(xi, 0, 1) * 16.0;
@@ -380,17 +501,17 @@ pub fn sample(i: usize, x: f32, y: f32, c: &Ctx) -> Cell {
             let period = h + len + hash(xi, 0, 3) * h;
             let head = (t * speed + hash(xi, 0, 4) * period) % period;
             let d = head - y;
-            if !(0.0..len).contains(&d) {
+            if !(0.0..len).contains(&d) && ring_boost < 0.18 {
                 return cell(' ', bg, bg);
             }
-            const GLYPHS: &[char] = &[
-                '0', '1', '2', '5', '7', 'Z', 'X', 'K', '#', '$', '%', '&', '*', '+', '=', '<', '>', ':', '|', '¦',
-                'Ξ', 'ψ', 'λ', 'Ж', 'Ф', 'Я',
-            ];
             let gi = (hash(xi, y as i32, (t * 6.0 + hash(xi, 9, 9) * 7.0) as u32) * GLYPHS.len() as f32) as usize;
-            let k = 1.0 - d / len;
-            let fg = if d < 1.0 { mix(c.ink, WHITE, 0.75) } else { scale(c.ink, 0.25 + 0.75 * k) };
-            cell(GLYPHS[gi % GLYPHS.len()], fg, bg)
+            let k = if (0.0..len).contains(&d) { 1.0 - d / len } else { ring_boost * 0.65 };
+            let fg = if d < 1.0 && (0.0..len).contains(&d) {
+                mix(c.ink, WHITE, 0.75)
+            } else {
+                mix(scale(c.ink, (0.25 + 0.75 * k).clamp(0.0, 1.0)), WHITE, ring_boost * 0.85)
+            };
+            cell(GLYPHS[gi % GLYPHS.len()], fg, mix(bg, c.ink, ring_boost * 0.22))
         }
         "stars" => {
             let mut bg = night_sky(y, h);
@@ -440,7 +561,6 @@ pub fn sample(i: usize, x: f32, y: f32, c: &Ctx) -> Cell {
             }
             cell(shade(k * 1.1), mix(tint, WHITE, 0.2), bg)
         }
-        "skull" => skull(x, y, c),
         "globe" => globe(x, y, c),
         "donut" => donut(x, y, c),
         "cube" => cube(x, y, c),
@@ -459,7 +579,20 @@ pub fn sample(i: usize, x: f32, y: f32, c: &Ctx) -> Cell {
             let lag = (sweep - a).rem_euclid(TAU);
             let trail = (1.0 - lag / 1.6).max(0.0);
             let ring = ((r / rmax * 4.0).fract() < 0.06) || dx.abs() < 0.3 || dy.abs() < 0.5;
-            let base = mix(bg, scale(c.ink, 0.35), trail * 0.6);
+            let mut base = mix(bg, scale(c.ink, 0.35), trail * 0.6);
+            if c.click_pulse > 0.01 && c.click_t < 1.0 {
+                let pcx = (c.click_x * 0.5 + 0.5) * w;
+                let pcy = (c.click_y * 0.5 + 0.5) * h;
+                let pd = ((x - pcx) * 0.5).hypot(y - pcy) / rmax.max(1.0);
+                let pr = c.click_t * 0.85;
+                let pulse = (-((pd - pr) / 0.06).powi(2)).exp() * c.click_pulse;
+                if pulse > 0.15 {
+                    base = mix(base, c.ink, pulse * 0.45);
+                    if (pd - pr).abs() < 0.03 {
+                        return cell('◎', mix(c.ink, WHITE, 0.5), base);
+                    }
+                }
+            }
             let blip = hash((x / 3.0) as i32, (y / 2.0) as i32, 70) < 0.012;
             if blip && trail > 0.05 {
                 return cell('●', scale(c.ink, 0.4 + trail), base);
@@ -546,54 +679,6 @@ fn norm(a: Rgb) -> Rgb {
     scale(a, 1.0 / dot(a, a).sqrt().max(1e-6))
 }
 
-fn sd_box(p: Rgb, b: Rgb, r: f32) -> f32 {
-    let q = (p.0.abs() - b.0, p.1.abs() - b.1, p.2.abs() - b.2);
-    let o = (q.0.max(0.0), q.1.max(0.0), q.2.max(0.0));
-    dot(o, o).sqrt() + q.0.max(q.1.max(q.2)).min(0.0) - r
-}
-
-fn ellipsoid(p: Rgb, r: Rgb) -> f32 {
-    let k = (p.0 / r.0, p.1 / r.1, p.2 / r.2);
-    (dot(k, k).sqrt() - 1.0) * r.0.min(r.1).min(r.2)
-}
-
-fn smin(a: f32, b: f32, k: f32) -> f32 {
-    let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
-    b + (a - b) * h - k * h * (1.0 - h)
-}
-
-fn smax(a: f32, b: f32, k: f32) -> f32 {
-    -smin(-a, -b, k)
-}
-
-fn eye_socket(p: Rgb) -> f32 {
-    ellipsoid((p.0.abs() - 0.27, p.1 + 0.02, p.2 - 0.6), (0.2, 0.17, 0.28))
-}
-
-fn nose_hole(p: Rgb) -> f32 {
-    let widen = 1.0 + (-(p.1 + 0.22)).max(0.0) * 3.0;
-    ellipsoid((p.0 / widen, p.1 + 0.28, p.2 - 0.62), (0.06, 0.12, 0.3))
-}
-
-fn skull_sdf(p: Rgb) -> f32 {
-    let (x, y, z) = p;
-    let cranium = ellipsoid((x, y - 0.24, z + 0.08), (0.8, 0.74, 0.92));
-    let face = ellipsoid((x, y + 0.04, z - 0.26), (0.62, 0.52, 0.52));
-    let cheeks = ellipsoid((x.abs() - 0.42, y + 0.2, z - 0.36), (0.2, 0.15, 0.2));
-    let maxilla = sd_box((x, y + 0.44, z - 0.38), (0.27, 0.09, 0.2), 0.08);
-    let jaw = sd_box((x, y + 0.7, z - 0.28), (0.3, 0.07, 0.26), 0.09);
-    let chin = ellipsoid((x, y + 0.75, z - 0.5), (0.16, 0.1, 0.1));
-    let mut d = smin(cranium, face, 0.22);
-    d = smin(d, cheeks, 0.12);
-    d = smin(d, maxilla, 0.12);
-    d = smin(d, smin(jaw, chin, 0.08), 0.06);
-    let temple = ellipsoid((x.abs() - 0.84, y - 0.02, z - 0.1), (0.2, 0.24, 0.3));
-    d = smax(d, -temple, 0.12);
-    d = smax(d, -eye_socket(p), 0.05);
-    d = smax(d, -nose_hole(p), 0.02);
-    d
-}
-
 fn march(u: f32, v: f32, bound: f32, f: &impl Fn(Rgb) -> f32) -> Option<(Rgb, Rgb)> {
     let r2 = u * u + v * v;
     if r2 > bound * bound {
@@ -642,35 +727,6 @@ fn rot_z(p: Rgb, a: f32) -> Rgb {
 
 fn lit(n: Rgb) -> f32 {
     dot(n, norm((-0.45, 0.55, 0.7))).max(0.0)
-}
-
-fn skull(x: f32, y: f32, c: &Ctx) -> Cell {
-    let (u, v) = view_uv(x, y, c, 0.36);
-    let yaw = (c.t * 0.3).sin() * 0.6;
-    let pitch = (c.t * 0.21).sin() * 0.08;
-    let obj = |p: Rgb| rot_x(rot_y(p, yaw), pitch);
-    let f = |p: Rgb| skull_sdf(obj(p));
-    let Some((p, n)) = march(u, v, 1.25, &f) else {
-        return plain();
-    };
-    let o = obj(p);
-    let ao = (f((p.0 + n.0 * 0.12, p.1 + n.1 * 0.12, p.2 + n.2 * 0.12)) / 0.12).clamp(0.0, 1.0);
-    if eye_socket(o) < 0.04 || nose_hole(o) < 0.03 {
-        return inked(' ', 0.0, c);
-    }
-    let key = lit(n);
-    let fill = dot(n, norm((0.6, -0.1, 0.5))).max(0.0) * 0.25;
-    let rim = (1.0 - n.2.max(0.0)).powi(2) * 0.25;
-    let mut l = ((key * 0.85 + fill) * (0.3 + 0.7 * ao) + rim).min(1.0);
-    let teeth = o.2 > 0.3 && o.0.abs() < 0.28 && (-0.64..-0.5).contains(&o.1);
-    if teeth {
-        let gap = ((o.0 + 0.28) / 0.07).fract() < 0.2 || (o.1 + 0.57).abs() < 0.012;
-        if gap {
-            return inked(' ', 0.0, c);
-        }
-        l = l.max(0.55);
-    }
-    inked(ramp(0.06 + 0.94 * l), l, c)
 }
 
 fn globe(x: f32, y: f32, c: &Ctx) -> Cell {
@@ -976,6 +1032,16 @@ fn aquarium(x: f32, y: f32, c: &Ctx) -> Cell {
             return cell(ch, mix(c.ink, WHITE, 0.65), bg);
         }
     }
+    if c.click_pulse > 0.01 && c.click_t < 1.15 && y >= surf {
+        let cx_c = (c.click_x * 0.5 + 0.5) * w;
+        let cy_c = (c.click_y * 0.5 + 0.5) * h;
+        let d = ((x - cx_c) * 0.5 / h.max(1.0)).hypot((y - cy_c) / h.max(1.0));
+        let r_w = c.click_t * 0.65;
+        let ring = (-((d - r_w) / 0.032).powi(2)).exp() * c.click_pulse;
+        if ring > 0.25 {
+            return cell(if ring > 0.55 { '○' } else { '·' }, mix(c.ink, WHITE, ring * 0.8), mix(bg, WHITE, ring * 0.18));
+        }
+    }
     cell(' ', bg, bg)
 }
 
@@ -1246,6 +1312,1620 @@ fn sysmon(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     }
 }
 
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+thread_local! {
+    static EYE_ROW: std::cell::RefCell<Vec<(f32, f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static EYE_GLITCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn watching_eye_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
+    const RAMP: &[char] = &[
+        ' ', '.', ':', '-', '=', '+', '*', '%', '&', 'W', 'M', '#', 'B', '8', 'S', '$',
+    ];
+    const GLITCH_CHARS: &[char] = &['W', '&', 'W', '&', 'M', 'W', '%', '#'];
+    let (w, h, t) = (cols.max(1) as f32, rows.max(1) as f32, c.t);
+    let bass = (c.bass + c.click_pulse * 0.72).clamp(0.0, 1.0);
+    let base_bg = bgo((0.010, 0.006, 0.008));
+
+    let rx_cells = (w * 0.42).max(4.0);
+    let ry_scale = (rx_cells * 0.52).max(2.0);
+    let inv_rx = 1.0 / rx_cells;
+    let inv_ry = 1.0 / ry_scale;
+    let cx = w * 0.50;
+    let cy = h * 0.51;
+
+    // Natural quick blink every 6.2s OR fast blink reflex when clicking the desktop!
+    let bt = t.rem_euclid(6.2);
+    let click_blink = if c.click_pulse > 0.1 && c.click_t < 0.24 {
+        1.0 - ((c.click_t / 0.24) * PI).sin().powf(1.3) * 0.94
+    } else {
+        1.0
+    };
+    let auto_blink = if (5.72..5.94).contains(&bt) {
+        let p = (bt - 5.72) / 0.22;
+        1.0 - (p * PI).sin().powf(1.4) * 0.94
+    } else {
+        1.0
+    };
+    let blink = auto_blink.min(click_blink);
+
+    // Smooth cursor tracking across full sclera without colliding with corners.
+    let mut gx = c.cursor_x * 0.36 + 0.05;
+    let mut gy = c.cursor_y * 0.17 + 0.04;
+    let g_lim = (gx / 0.38).hypot(gy / 0.19);
+    if g_lim > 1.0 {
+        gx /= g_lim;
+        gy /= g_lim;
+    }
+
+    let iris_r = 0.47 + 0.022 * bass;
+    let iris_r2 = iris_r * iris_r;
+    let g_tick = (t * 8.0) as u32;
+    let t_row = (t * 1.5) as i32;
+
+    let red_ink: Rgb = if c.custom { c.ink } else { (1.0, 0.13, 0.12) };
+    let cyan_ink: Rgb = (0.12, 0.96, 0.94);
+
+    // Chromatic shift in terminal cells — O(1) lookup into cached row buffer (2x faster than double-sampling!).
+    let ca_cells = ((0.042 + 0.030 * bass) * rx_cells).round().clamp(1.0, 10.0) as usize;
+    let ca_bg_cells = ((0.046 + 0.032 * bass) * rx_cells).round().clamp(1.0, 12.0) as usize;
+
+    // Precompute capillary sharpness once per frame (not per cell!).
+    let sharp_main = 12.0 - 5.0 * bass;
+    let m_reach_max = 0.42 + 0.48 * bass;
+    let l_reach_max = 0.40 + 0.46 * bass;
+    let iris_halo_inv = 1.0 / (0.06 + 0.20 * bass);
+
+    out.reserve(cols * rows);
+
+    EYE_ROW.with_borrow_mut(|row_buf| {
+        EYE_GLITCH.with_borrow_mut(|gl_buf| {
+            row_buf.resize(cols, (0.0, 0.0, 0.0));
+            gl_buf.resize(cols, 0.0);
+
+            for y in 0..rows {
+                let yi = y as i32;
+                let band_id = yi / 2;
+                let tear_shift = if hash(band_id, 11, g_tick) < 0.04 + 0.10 * bass {
+                    (hash(band_id, 29, g_tick) - 0.5) * (0.055 + 0.13 * bass)
+                } else {
+                    0.0
+                };
+                let py = (y as f32 - cy) * inv_ry;
+                let row_gate = hash(yi, t_row, 269) < 0.84;
+
+                // Pass 1: evaluate eye anatomy & corner glitch ONCE per cell in this row.
+                for x in 0..cols {
+                    let px = (x as f32 - cx) * inv_rx + tear_shift;
+                    let mut out_anat = (0.0f32, 0.0f32, 0.0f32);
+
+                    if (-1.04..=1.02).contains(&px) {
+                        let u = ((px + 1.02) / 2.00).clamp(0.0, 1.0);
+                        let arch = (u * PI).sin().max(0.0);
+                        let duct_pinch = smoothstep(0.0, 0.14, u);
+                        let y_top = -0.54 * arch.powf(0.68) * (0.34 + 0.66 * duct_pinch) * (1.05 - 0.10 * u) * blink;
+                        let y_bot = 0.51 * arch.powf(0.76) * (0.28 + 0.72 * duct_pinch) * (0.88 + 0.18 * u) * blink;
+
+                        if (-1.02..=0.98).contains(&px) && y_bot > y_top + 0.006 && py >= y_top && py <= y_bot {
+                            // Pupil/iris checked FIRST so it is NEVER occluded by any corner tissue!
+                            let ix = px - gx;
+                            let iy = py - gy;
+                            let ir2 = ix * ix + iy * iy;
+                            if ir2 < iris_r2 {
+                                let gl_x = (ix + 0.03) / 0.062;
+                                let gl_y = (iy + 0.01) / 0.038;
+                                let glint = (-(gl_x * gl_x + gl_y * gl_y)).exp()
+                                    * (0.52 + 0.48 * hash((px * 64.0) as i32, yi, 203));
+
+                                let streak_band = ((iy + 0.32) * 15.0).floor() as i32;
+                                let streak = if ix > 0.12 && (matches!(streak_band, 4 | 6 | 9) || hash(streak_band, 3, 207) > 0.82) {
+                                    let y_sub = ((iy + 0.32) * 15.0).fract();
+                                    let thin = smoothstep(0.0, 0.25, y_sub) * smoothstep(0.85, 0.45, y_sub);
+                                    smoothstep(0.12, 0.42, ix) * thin * (0.68 + 0.28 * bass)
+                                } else {
+                                    0.0
+                                };
+                                let v = (glint * 0.78 + streak).clamp(0.0, 0.94);
+                                out_anat = (v, 0.0, 0.0);
+                            } else {
+                                // Smooth continuous 3D eyeball shading across full width (NO hard vertical seam on left!).
+                                let ball_r2 = (px * 0.84) * (px * 0.84) + (py * 1.18) * (py * 1.18);
+                                let sphere = (1.06 - ball_r2 * 0.56).clamp(0.18, 1.0);
+                                let top_lash_sh = smoothstep(0.0, 0.12, py - y_top);
+                                let bot_rim_sh = smoothstep(0.0, 0.07, y_bot - py);
+                                let inner_corner = smoothstep(-1.02, -0.68, px);
+                                let outer_corner = smoothstep(0.98, 0.68, px);
+                                let moist_tex = 0.84 + 0.22 * noise(px * 12.0, py * 13.0, 209);
+                                let sclera = (sphere
+                                    * (0.24 + 0.76 * top_lash_sh)
+                                    * (0.45 + 0.55 * bot_rim_sh)
+                                    * (0.36 + 0.64 * inner_corner)
+                                    * (0.38 + 0.62 * outer_corner)
+                                    * moist_tex)
+                                    .clamp(0.0, 1.0);
+
+                                // Fast radial branching capillaries (no atan2, no heavy 3-octave fbm!).
+                                let mut v_branch = 0.0f32;
+                                let mdx = (px + 0.96).max(0.02);
+                                let m_dist = mdx.hypot(py - 0.02);
+                                if m_dist < m_reach_max {
+                                    let slope = (py - 0.02) / (mdx + 0.18);
+                                    let warp = (noise(m_dist * 6.0, slope * 4.5 + 1.7, 211) - 0.5) * 0.55;
+                                    let fil = (1.0 - ((slope * 9.5 + warp * 5.2).sin()).abs()).clamp(0.0, 1.0);
+                                    let m_reach = smoothstep(m_reach_max, 0.02, m_dist);
+                                    v_branch = v_branch.max(fil.powf(sharp_main) * m_reach);
+                                }
+                                let ldx = (0.96 - px).max(0.02);
+                                let l_dist = ldx.hypot(py - 0.03);
+                                if l_dist < l_reach_max {
+                                    let slope = (py - 0.03) / (ldx + 0.18);
+                                    let warp = (noise(l_dist * 6.0 + 3.1, slope * 4.5, 217) - 0.5) * 0.52;
+                                    let fil = (1.0 - ((slope * 9.0 + warp * 5.2).sin()).abs()).clamp(0.0, 1.0);
+                                    let l_reach = smoothstep(l_reach_max, 0.02, l_dist);
+                                    v_branch = v_branch.max(fil.powf(sharp_main) * l_reach);
+                                }
+                                // Perilimbal bass capillaries flaring right around the dark iris edge.
+                                let ir = ir2.sqrt();
+                                let d_iris = (ir - iris_r) * iris_halo_inv;
+                                if d_iris < 2.2 {
+                                    let i_reach = (-(d_iris * d_iris)).exp() * (0.10 + 0.85 * bass);
+                                    let i_slope = (iy / (ix.abs() + 0.22)) * ix.signum();
+                                    let i_warp = (noise(ir * 9.0, i_slope * 4.5, 221) - 0.5) * 0.45;
+                                    let i_fil = (1.0 - ((i_slope * 13.0 + i_warp * 6.5).sin()).abs()).clamp(0.0, 1.0);
+                                    v_branch += i_fil.powf(sharp_main) * i_reach;
+                                }
+                                // Smooth natural pink/red corner tint (caruncle on far left + outer corner), zero hard edges!
+                                let caruncle_tint = smoothstep(-0.74, -0.96, px) * 0.55;
+                                let corner_flush = (smoothstep(-0.68, -0.92, px) + smoothstep(0.74, 0.95, px)) * (0.18 + 0.24 * bass);
+                                let vein = (v_branch * (0.72 + 1.65 * bass) + corner_flush + caruncle_tint).clamp(0.0, 1.0);
+                                let scl_out = (sclera * (1.0 - vein * (0.68 + 0.24 * bass))).clamp(0.0, 1.0);
+                                out_anat = (scl_out, vein, 0.0);
+                            }
+                        } else {
+                            // Organic upper & lower eyelid crease highlight (fast 1-octave noise, no geometric rings).
+                            let d_up = y_top - py;
+                            let brow_bias = smoothstep(0.82, 0.14, u);
+                            let fold_w = 0.11 + 0.07 * brow_bias;
+                            if d_up > 0.028 && d_up < 0.028 + fold_w {
+                                let tex = noise(px * 9.5 + 0.8, py * 12.0 - 1.2, 223);
+                                if tex > 0.34 {
+                                    let prof = ((d_up - 0.028) / fold_w * PI).sin();
+                                    let lum = (prof * arch.powf(0.45) * (0.28 + 0.72 * brow_bias) * ((tex - 0.22) * 1.25) * 0.90).clamp(0.0, 0.90);
+                                    out_anat = (lum * 0.80, lum * 0.90, lum);
+                                }
+                            } else {
+                                let d_dn = py - y_bot;
+                                if (0.022..0.115).contains(&d_dn) {
+                                    let tex = noise(px * 10.5 - 1.5, py * 12.0 + 0.6, 227);
+                                    if tex > 0.36 {
+                                        let prof = ((d_dn - 0.022) / 0.093 * PI).sin();
+                                        let low_bias = smoothstep(0.80, 0.18, u);
+                                        let lum = (prof * arch.powf(0.55) * (0.25 + 0.75 * low_bias) * tex * 0.76).clamp(0.0, 0.76);
+                                        out_anat = (lum * 0.74, lum * 0.86, lum);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    row_buf[x] = out_anat;
+
+                    // Corner VHS static mask cached once per cell in this row.
+                    let socket_d = (px * 0.78).hypot(py * 1.02);
+                    let outside_socket = smoothstep(0.76, 1.24, socket_d);
+                    gl_buf[x] = if outside_socket > 0.02 && row_gate {
+                        let qx = (px * 5.2).floor() as i32;
+                        if hash(qx, yi, 271) < 0.70 {
+                            let cluster = noise(px * 1.65 - 0.4, py * 2.5 + 0.6, 263) * 0.70
+                                + noise(px * 3.8 + 1.2, py * 5.0, 265) * 0.30;
+                            let bl_boost = smoothstep(0.05, -0.55, px) * smoothstep(-0.05, 0.48, py) * 0.24;
+                            let r_boost = smoothstep(0.55, 0.98, px) * smoothstep(-0.35, 0.25, py) * 0.14;
+                            let thresh = 0.51 - bl_boost - r_boost - outside_socket * 0.13 - bass * 0.07;
+                            if cluster > thresh {
+                                ((cluster - thresh) * 2.9).clamp(0.22, 0.95)
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                }
+
+                // Pass 2: compose pure 2-channel Red/Cyan cells via O(1) horizontal lookup!
+                for x in 0..cols {
+                    let xi = x as i32;
+                    let (w_r, v_r, f_r) = row_buf[x.saturating_sub(ca_cells)];
+                    let (w_c, _v_c, f_c) = row_buf[(x + ca_cells).min(cols - 1)];
+
+                    let r_sig = (w_r * 0.98 + v_r * (0.92 + 0.38 * bass) + f_r * 0.30).clamp(0.0, 1.0);
+                    let c_sig = (w_c * 0.96 + f_c * 0.14).clamp(0.0, 1.0);
+
+                    let eye_r = (r_sig * red_ink.0 + c_sig * cyan_ink.0 * 0.25).clamp(0.0, 1.0);
+                    let eye_g = (c_sig * cyan_ink.1 + r_sig * (if c.custom { red_ink.1 * 0.65 } else { 0.04 })).clamp(0.0, 1.0);
+                    let eye_b = (c_sig * cyan_ink.2 + r_sig * (if c.custom { red_ink.2 * 0.65 } else { 0.04 })).clamp(0.0, 1.0);
+                    let eye_peak = eye_r.max(eye_g).max(eye_b);
+
+                    if eye_peak > 0.05 {
+                        let dither = (hash(xi, yi, 251) - 0.5) * 0.11;
+                        let lum_char = (r_sig.max(c_sig) * 0.94 + dither).clamp(0.04, 1.0);
+                        let idx = ((lum_char * (RAMP.len() - 1) as f32).round() as usize).min(RAMP.len() - 1);
+                        let fg = (eye_r, eye_g, eye_b);
+                        let cell_bg = mix(base_bg, fg, 0.12 + 0.06 * bass);
+                        out.push(cell(RAMP[idx], fg, cell_bg));
+                        continue;
+                    }
+
+                    let gr = gl_buf[x.saturating_sub(ca_bg_cells)];
+                    let gc = gl_buf[(x + ca_bg_cells).min(cols - 1)];
+                    if gr > 0.05 || gc > 0.05 {
+                        let fg = (
+                            (gr * red_ink.0 * (0.90 + 0.25 * bass)).clamp(0.0, 1.0),
+                            (gc * cyan_ink.1 * 0.88).clamp(0.0, 1.0),
+                            (gc * cyan_ink.2 * 0.90).clamp(0.0, 1.0),
+                        );
+                        let ci = (hash(xi, yi, 277) * GLITCH_CHARS.len() as f32) as usize % GLITCH_CHARS.len();
+                        let cell_bg = mix(base_bg, fg, 0.14);
+                        out.push(cell(GLITCH_CHARS[ci], fg, cell_bg));
+                        continue;
+                    }
+
+                    let px = (x as f32 - cx) * inv_rx + tear_shift;
+                    let socket_d = (px * 0.78).hypot(py * 1.02);
+                    if (0.55..1.18).contains(&socket_d) && hash(xi, yi, 259) < 0.45 {
+                        let halo = (1.0 - ((socket_d - 0.82) / 0.36).abs()).clamp(0.0, 1.0)
+                            * noise(px * 5.0, py * 6.5, 257);
+                        if halo > 0.30 {
+                            let dr = (halo * (0.22 + 0.15 * bass)).clamp(0.0, 0.40);
+                            let fg = scale(red_ink, dr);
+                            out.push(cell(':', fg, mix(base_bg, fg, 0.18)));
+                            continue;
+                        }
+                    } else if socket_d > 1.05 && hash(xi, yi, 281) < 0.16 {
+                        let dim_r = (0.12 + 0.09 * bass) * smoothstep(1.05, 1.30, socket_d);
+                        out.push(cell(':', scale(red_ink, dim_r), mix(base_bg, scale(red_ink, 0.05), 0.6)));
+                        continue;
+                    }
+
+                    out.push(cell(' ', base_bg, base_bg));
+                }
+            }
+        });
+    });
+}
+
+thread_local! {
+    static CE_ROW: std::cell::RefCell<Vec<(f32, f32, f32, f32)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static CE_GLITCH: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn crimson_eye_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
+    // Gothic 3D spherical crimson-black-white ASCII eye matching the reference video 1-in-1:
+    // - Crisp bright white spherical sclera + rich blood-red branching capillaries
+    // - Fiery radial-fibrous crimson iris + dark limbal ring + expanding pitch-black pupil on bass
+    // - Clean white upper-left corneal catchlight + curved dark-gapped upper/lower eyelid creases
+    // - Full 3D gaze tracking (`yaw`, `pitch` -> spherical iris foreshortening)
+    // - Horizontal VHS glitch tears & cyan/crimson peripheral overdrive pulses on bass!
+    const RAMP: &[char] = &[
+        ' ', '.', ':', '-', '=', '+', '*', '%', 'W', 'M', '#', 'B', '8', 'S', '$',
+    ];
+    const GLITCH_CHARS: &[char] = &['W', '&', 'M', '%', '#', '8', '$', '='];
+    let (w, h, t) = (cols.max(1) as f32, rows.max(1) as f32, c.t);
+    let bass = (c.bass + c.click_pulse * 0.85).clamp(0.0, 1.0);
+    let base_bg = bgo((0.008, 0.004, 0.006));
+
+    // Wide dramatic almond eye spanning ~86% width, aspect-corrected (cells are ~1:2 w:h).
+    let rx_cells = (w * 0.44).max(4.0);
+    let ry_scale = (rx_cells * 0.50).max(2.0);
+    let inv_rx = 1.0 / rx_cells;
+    let inv_ry = 1.0 / ry_scale;
+    let cx = w * 0.50;
+    let cy = h * 0.50;
+
+    // Occasional natural quick blink every 6.6s OR sharp blink reflex on desktop click!
+    let bt = t.rem_euclid(6.6);
+    let click_blink = if c.click_pulse > 0.1 && c.click_t < 0.24 {
+        1.0 - ((c.click_t / 0.24) * PI).sin().powf(1.4) * 0.96
+    } else {
+        1.0
+    };
+    let auto_blink = if (5.92..6.14).contains(&bt) {
+        let p = (bt - 5.92) / 0.22;
+        1.0 - (p * PI).sin().powf(1.5) * 0.96
+    } else {
+        1.0
+    };
+    let blink = auto_blink.min(click_blink);
+
+    // Real mouse cursor tracking -> 3D yaw & pitch rotation across the whole eyeball!
+    let mut gx = c.cursor_x * 0.34;
+    let mut gy = c.cursor_y * 0.19;
+    let g_lim = (gx / 0.36).hypot(gy / 0.21);
+    if g_lim > 1.0 {
+        gx /= g_lim;
+        gy /= g_lim;
+    }
+
+    // Spherical foreshortening when gazing away from center (elliptical iris perspective!).
+    let yaw_shrink = (1.0 - gx * gx * 0.52).clamp(0.76, 1.0);
+    let pitch_shrink = (1.0 - gy * gy * 0.48).clamp(0.80, 1.0);
+    let inv_ys = 1.0 / yaw_shrink;
+    let inv_ps = 1.0 / pitch_shrink;
+
+    // Iris radius ~0.41; Pupil dilates visibly on bass (`[OVERDRIVE]`)!
+    let iris_r = 0.415 + 0.015 * bass;
+    let limbal_in = iris_r - 0.055;
+    let pupil_r = 0.165 + 0.095 * bass.powf(0.85);
+    let iris_r2 = iris_r * iris_r;
+
+    let g_tick = (t * 10.0) as u32;
+    let t_row = (t * 2.2) as i32;
+
+    let crimson_ink: Rgb = if c.custom { c.ink } else { (0.94, 0.09, 0.13) };
+    let cyan_ink: Rgb = (0.14, 0.94, 0.95);
+
+    // Subtle chromatic edge at idle (1 cell), widening on bass hits like the video's horizontal aberration!
+    let ca_cells = ((0.012 + 0.036 * bass) * rx_cells).round().clamp(1.0, 9.0) as usize;
+    let ca_bg_cells = ((0.020 + 0.042 * bass) * rx_cells).round().clamp(1.0, 11.0) as usize;
+
+    let vein_sharp = 10.5 - 4.8 * bass;
+    let m_reach_max = 0.68 + 0.42 * bass;
+    let l_reach_max = 0.60 + 0.42 * bass;
+
+    out.reserve(cols * rows);
+
+    CE_ROW.with_borrow_mut(|row_buf| {
+        CE_GLITCH.with_borrow_mut(|gl_buf| {
+            // (white_sclera, crimson_iris_or_vein, dark_pupil_mask, catchlight)
+            row_buf.resize(cols, (0.0, 0.0, 0.0, 0.0));
+            gl_buf.resize(cols, 0.0);
+
+            for y in 0..rows {
+                let yi = y as i32;
+                let band_id = yi / 2;
+                let band_r = hash(band_id, 41, g_tick);
+                // Crisp horizontal VHS tear slices cutting across eyeball rows on bass (exact match to video!).
+                let tear_shift = if band_r < 0.03 + 0.22 * bass {
+                    (hash(band_id, 53, g_tick) - 0.5) * (0.05 + 0.24 * bass)
+                } else {
+                    0.0
+                };
+                let py = (y as f32 - cy) * inv_ry;
+                let row_gate = hash(yi, t_row, 419) < (0.68 + 0.28 * bass);
+
+                for x in 0..cols {
+                    let px = (x as f32 - cx) * inv_rx + tear_shift;
+                    let mut scl_v = 0.0f32;
+                    let mut crim_v = 0.0f32;
+                    let mut pup_m = 0.0f32;
+                    let mut glint_v = 0.0f32;
+
+                    if (-1.04..=1.02).contains(&px) {
+                        let u = ((px + 1.02) / 2.00).clamp(0.0, 1.0);
+                        let arch = (u * PI).sin().max(0.0);
+                        // Pointed left medial tear duct & sleek pointed right outer corner.
+                        let duct_pinch = smoothstep(0.0, 0.14, u);
+                        let y_top = -0.58 * arch.powf(0.68) * (0.28 + 0.72 * duct_pinch) * (1.03 - 0.08 * u) * blink;
+                        let y_bot = 0.49 * arch.powf(0.76) * (0.26 + 0.74 * duct_pinch) * (0.90 + 0.16 * u) * blink;
+
+                        if (-1.00..=0.98).contains(&px) && y_bot > y_top + 0.008 && py >= y_top && py <= y_bot {
+                            // Eyelid lash-line shadow framing top & bottom aperture.
+                            let top_lash_sh = smoothstep(0.0, 0.11, py - y_top);
+                            let bot_rim_sh = smoothstep(0.0, 0.06, y_bot - py);
+                            let lid_ao = (0.14 + 0.86 * top_lash_sh) * (0.38 + 0.62 * bot_rim_sh);
+
+                            // 3D sphere normal & rotated gaze coordinates for iris/pupil.
+                            let ix = (px - gx) * inv_ys;
+                            let iy = (py - gy) * inv_ps;
+                            let ir2 = ix * ix + iy * iy;
+
+                            if ir2 < iris_r2 {
+                                let ir = ir2.sqrt();
+                                if ir < pupil_r {
+                                    pup_m = 1.0;
+                                    // Razor-sharp bright white catchlight sitting inside upper-left pupil/iris zone!
+                                    let cx_gl = (ix + pupil_r * 0.34) / 0.044;
+                                    let cy_gl = (iy + pupil_r * 0.34) / 0.028;
+                                    let gd2 = cx_gl * cx_gl + cy_gl * cy_gl;
+                                    if gd2 < 2.2 {
+                                        glint_v = (-gd2 * 1.10).exp().clamp(0.0, 1.0);
+                                    }
+                                } else {
+                                    // Deep fiery gothic crimson fibrous iris (pure crimson/black contrast + dark limbal ring):
+                                    let ang = iy.atan2(ix);
+                                    let rn = ((ir - pupil_r) / (limbal_in - pupil_r).max(0.04)).clamp(0.0, 1.0);
+                                    let limbal = smoothstep(iris_r, limbal_in, ir);
+                                    let inner_bevel = smoothstep(pupil_r, pupil_r + 0.022, ir);
+                                    let (s1, c1) = (ang * 7.0).sin_cos();
+                                    let (s2, c2) = (ang * 21.0).sin_cos();
+                                    let f1 = 0.5 + 0.5 * noise(c1 * 3.8 + rn * 2.5, s1 * 3.8 + t * 0.14, 431);
+                                    let f2 = 0.5 + 0.5 * (ang * 48.0 + noise(c2 * 4.2, s2 * 4.2, 433) * 4.5).sin();
+                                    let collarette = (-((rn - 0.32) / 0.15).powi(2)).exp() * 0.28;
+                                    let spokes = ((f1 * 0.62 + f2 * 0.38).powf(1.35) + collarette) * limbal * inner_bevel;
+
+                                    let bot_light = 0.78 + 0.36 * (iy / iris_r).clamp(-0.6, 1.0);
+                                    let fiber_base = 0.28 + 0.72 * spokes;
+                                    let iris_crimson = (fiber_base * limbal * inner_bevel * bot_light * lid_ao * (1.18 + 0.38 * bass)).clamp(0.0, 1.0);
+
+                                    let cx_gl = (ix + pupil_r * 0.44) / 0.050;
+                                    let cy_gl = (iy + pupil_r * 0.44) / 0.032;
+                                    let gd2 = cx_gl * cx_gl + cy_gl * cy_gl;
+                                    glint_v = if gd2 < 1.8 { (-gd2 * 1.35).exp() * 0.90 } else { 0.0 };
+
+                                    // Vivid ruby-crimson iris fibers, pure white catchlight!
+                                    crim_v = iris_crimson;
+                                    scl_v = ((spokes - 0.74).max(0.0) * 0.52 * lid_ao).max(glint_v);
+                                }
+                            } else {
+                                // Crisp 3D white sclera with spherical falloff into corners & lids.
+                                let ball_r2 = (px * 0.86) * (px * 0.86) + (py * 1.22) * (py * 1.22);
+                                let sphere = (1.08 - ball_r2 * 0.52).clamp(0.22, 1.0);
+                                let inner_fade = smoothstep(-1.00, -0.74, px);
+                                let outer_fade = smoothstep(0.98, 0.70, px);
+                                let iris_ao = smoothstep(iris_r, iris_r + 0.040, ir2.sqrt());
+                                let tex = 0.89 + 0.15 * noise(px * 14.0, py * 14.0, 439);
+                                let sclera = (sphere * lid_ao * (0.38 + 0.62 * inner_fade) * (0.42 + 0.58 * outer_fade) * (0.42 + 0.58 * iris_ao) * tex)
+                                    .clamp(0.0, 1.0);
+
+                                // Sharp 2-harmonic branching arterial capillaries from medial & lateral corners!
+                                let mut vein = 0.0f32;
+                                let mdx = (px + 0.96).max(0.02);
+                                let m_dist = mdx.hypot(py - 0.01);
+                                if m_dist < m_reach_max {
+                                    let slope = (py - 0.01) / (mdx + 0.16);
+                                    let warp = (noise(m_dist * 6.5, slope * 4.8 + 1.4, 443) - 0.5) * 0.58;
+                                    let fil1 = (1.0 - ((slope * 10.5 + warp * 5.2).sin()).abs()).clamp(0.0, 1.0);
+                                    let fil2 = (1.0 - ((slope * 21.0 - warp * 7.5 + m_dist * 4.0).sin()).abs()).clamp(0.0, 1.0);
+                                    let mr = smoothstep(m_reach_max, 0.02, m_dist);
+                                    vein = vein.max((fil1.powf(vein_sharp) + fil2.powf(vein_sharp + 3.0) * (0.45 + 0.55 * bass)) * mr);
+                                }
+                                let ldx = (0.96 - px).max(0.02);
+                                let l_dist = ldx.hypot(py - 0.02);
+                                if l_dist < l_reach_max {
+                                    let slope = (py - 0.02) / (ldx + 0.16);
+                                    let warp = (noise(l_dist * 6.5 + 2.7, slope * 4.8, 449) - 0.5) * 0.54;
+                                    let fil1 = (1.0 - ((slope * 9.5 + warp * 5.2).sin()).abs()).clamp(0.0, 1.0);
+                                    let fil2 = (1.0 - ((slope * 19.5 - warp * 7.5 + l_dist * 4.2).sin()).abs()).clamp(0.0, 1.0);
+                                    let lr = smoothstep(l_reach_max, 0.02, l_dist);
+                                    vein = vein.max((fil1.powf(vein_sharp) + fil2.powf(vein_sharp + 3.0) * (0.45 + 0.55 * bass)) * lr);
+                                }
+                                // Soft pink-red fleshy caruncle glow in far-left tear duct corner.
+                                let caruncle = smoothstep(-0.72, -0.96, px) * 0.78;
+                                let outer_flush = smoothstep(0.76, 0.96, px) * (0.34 + 0.28 * bass);
+                                let vein_total = (vein * (0.95 + 1.65 * bass) + caruncle + outer_flush).clamp(0.0, 1.0);
+
+                                crim_v = vein_total * lid_ao.sqrt();
+                                scl_v = (sclera * (1.0 - vein_total * (0.86 + 0.12 * bass))).clamp(0.0, 1.0);
+                            }
+                        } else {
+                            // Crisp silver-crimson upper eyelid brow ridge & lower lid crease (dark lash gap between!).
+                            let d_up = y_top - py;
+                            if (0.032..0.155).contains(&d_up) {
+                                let prof = ((d_up - 0.032) / 0.123 * PI).sin();
+                                let tex = 0.36 + 0.64 * noise(px * 9.5 + 0.8, py * 11.5 - 1.2, 457);
+                                let arch_f = arch.powf(0.45);
+                                let lum = (prof * arch_f * tex * 0.94).clamp(0.0, 0.94);
+                                scl_v = lum * 0.86;
+                                crim_v = lum * 0.56;
+                            } else {
+                                let d_dn = py - y_bot;
+                                if (0.026..0.115).contains(&d_dn) {
+                                    let prof = ((d_dn - 0.026) / 0.089 * PI).sin();
+                                    let tex = 0.32 + 0.68 * noise(px * 10.5 - 1.5, py * 11.5 + 0.6, 461);
+                                    let lum = (prof * arch.powf(0.55) * tex * 0.70).clamp(0.0, 0.70);
+                                    scl_v = lum * 0.74;
+                                    crim_v = lum * 0.62;
+                                }
+                            }
+                        }
+                    }
+
+                    row_buf[x] = (scl_v, crim_v, pup_m, glint_v);
+
+                    // Crisp peripheral glitch bursts (mostly crisp red & white ASCII static strips along edges).
+                    let socket_d = (px * 0.76).hypot(py * 1.02);
+                    let edge_mask = smoothstep(0.74, 1.15, socket_d);
+                    gl_buf[x] = if edge_mask > 0.02 && row_gate {
+                        let qx = (px * 4.4).floor() as i32;
+                        if hash(qx, yi, 467) < 0.60 {
+                            let band = noise(px * 1.8 - 0.3, py * 3.1 + 0.8, 471) * 0.68
+                                + noise(px * 4.5 + 1.1, py * 6.0, 479) * 0.32;
+                            let thresh = 0.56 - edge_mask * 0.15 - bass * 0.12;
+                            if band > thresh {
+                                ((band - thresh) * 3.2).clamp(0.24, 0.96)
+                            } else {
+                                0.0
+                            }
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                }
+
+                // Pass 2: compose crisp crimson-black-white cells + subtle cyan/red aberration on edges!
+                for x in 0..cols {
+                    let xi = x as i32;
+                    let (sw, cv, pm, gl) = row_buf[x];
+                    let (sw_l, _cv_l, _, gl_l) = row_buf[x.saturating_sub(ca_cells)];
+                    let (sw_r, _cv_r, _, gl_r) = row_buf[(x + ca_cells).min(cols - 1)];
+
+                    if pm > 0.5 && gl < 0.08 && sw_l < 0.15 && sw_r < 0.15 {
+                        out.push(cell(' ', base_bg, base_bg));
+                        continue;
+                    }
+
+                    let peak = sw.max(cv).max(gl).max((sw_l - sw).abs() * 0.70).max((sw_r - sw).abs() * 0.70);
+                    if peak > 0.055 {
+                        let rim_r = (sw_l - sw).max(0.0) * 0.82;
+                        let rim_c = (sw_r - sw).max(0.0) * 0.82;
+                        let w_core = sw.max(gl).max(gl_l.max(gl_r) * 0.32);
+
+                        let r = (w_core * 0.96 + cv * crimson_ink.0 + rim_r).clamp(0.0, 1.0);
+                        let g = (w_core * 0.95 + cv * crimson_ink.1 * 0.38 + rim_c * cyan_ink.1).clamp(0.0, 1.0);
+                        let b = (w_core * 0.97 + cv * crimson_ink.2 * 0.34 + rim_c * cyan_ink.2).clamp(0.0, 1.0);
+
+                        let dither = (hash(xi, yi, 487) - 0.5) * 0.10;
+                        let lum_c = (w_core.max(cv * 0.92).max(gl) + dither).clamp(0.04, 1.0);
+                        let idx = ((lum_c * (RAMP.len() - 1) as f32).round() as usize).min(RAMP.len() - 1);
+                        let fg = (r, g, b);
+                        let cell_bg = mix(base_bg, fg, 0.10 + 0.05 * bass);
+                        out.push(cell(RAMP[idx], fg, cell_bg));
+                        continue;
+                    }
+
+                    let g_mid = gl_buf[x];
+                    let g_l = gl_buf[x.saturating_sub(ca_bg_cells)];
+                    let g_r = gl_buf[(x + ca_bg_cells).min(cols - 1)];
+                    if g_mid > 0.05 || g_l > 0.05 || g_r > 0.05 {
+                        let is_white_glitch = hash(xi / 4, yi, 491) > 0.64;
+                        let fg = if is_white_glitch {
+                            let v = g_mid.max(g_l * 0.55).max(g_r * 0.55).clamp(0.0, 1.0);
+                            (
+                                (v * 0.92 + g_l * 0.18).clamp(0.0, 1.0),
+                                (v * 0.86 + g_r * cyan_ink.1 * 0.18).clamp(0.0, 1.0),
+                                (v * 0.88 + g_r * cyan_ink.2 * 0.20).clamp(0.0, 1.0),
+                            )
+                        } else {
+                            (
+                                (g_l.max(g_mid) * crimson_ink.0 * (0.95 + 0.25 * bass)).clamp(0.0, 1.0),
+                                (g_r * cyan_ink.1 * 0.42).clamp(0.0, 1.0),
+                                (g_r * cyan_ink.2 * 0.48).clamp(0.0, 1.0),
+                            )
+                        };
+                        let ci = (hash(xi, yi, 499) * GLITCH_CHARS.len() as f32) as usize % GLITCH_CHARS.len();
+                        let cell_bg = mix(base_bg, fg, 0.11);
+                        out.push(cell(GLITCH_CHARS[ci], fg, cell_bg));
+                        continue;
+                    }
+
+                    out.push(cell(' ', base_bg, base_bg));
+                }
+            }
+        });
+    });
+}
+
+thread_local! {
+    static FOG_PIX: std::cell::RefCell<Vec<Rgb>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn fogwalk(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
+    // True native resolution matching every quality preset (Low/Medium/High/Ultra) just like all other wallpapers!
+    let pw = cols.max(1);
+    let ph = (rows * 2).max(2);
+    let w = pw as f32;
+    let h = ph as f32;
+    let aspect = (w / h).max(0.5);
+    let t = c.t;
+    let horizon = 0.435f32;
+
+    // Neutral cool-grey Silent Hill / PS1 palette; subtly tintable if user overrides color.
+    let tint = |g: f32| -> Rgb {
+        let g = g.clamp(0.0, 1.0);
+        let base = (g * 0.985, g * 0.99, (g * 1.015).min(1.0));
+        if c.custom {
+            mix(base, (c.ink.0 * g, c.ink.1 * g, c.ink.2 * g), 0.32)
+        } else {
+            base
+        }
+    };
+    let fog_lum = 0.715f32;
+    let fog_col = tint(fog_lum);
+
+    FOG_PIX.with_borrow_mut(|pix| {
+        pix.resize(pw * ph, fog_col);
+
+        // Zero-slip walking kinematics with natural stride depth (z_front=1.03 -> z_back=0.91, dz=0.12)
+        // so boots keep rigid anatomical length without rubber stretching while locking 1:1 to the dirt!
+        let cycle_sec = 1.20f32;
+        let z_front = 1.03f32;
+        let z_back = 0.91f32;
+        let stance_frac = 0.55f32;
+        let walk_speed = (z_front - z_back) / (stance_frac * cycle_sec);
+        let walk_z = t * walk_speed;
+
+        // 1. Overcast stratus sky, soft darker misty hills, horizon shack, and fine PS1 grey field.
+        for py in 0..ph {
+            let v = (py as f32 + 0.5) / h;
+            let row_off = py * pw;
+            if v < horizon {
+                let sky_k = (v / horizon).clamp(0.0, 1.0);
+                for px in 0..pw {
+                    let x_norm = (px as f32 + 0.5) / w;
+                    let u = (x_norm - 0.5) * 2.0 * aspect;
+                    let u_norm = u / aspect;
+
+                    // Overcast stratus clouds (fast 2-layer noise so High/Ultra stay silky fast).
+                    let c1 = noise(u * 0.75 - v * 1.25 + t * 0.008, v * 4.2, 301);
+                    let c2 = noise(u * 2.1 + v * 2.4 - t * 0.005, v * 8.5, 303);
+                    let clouds = (c1 - 0.5) * 0.085 + (c2 - 0.5) * 0.032;
+                    let right_storm = smoothstep(-0.35, 0.95, u_norm) * (1.0 - sky_k * 0.65) * 0.14;
+                    let top_vig = (1.0 - sky_k).powi(2) * 0.08;
+                    let mut g = 0.53 + 0.19 * sky_k.powf(1.25) - right_storm - top_vig + clouds;
+
+                    // Soft distant mountain ridge: slightly darker than sky at crest, dissolving into fog.
+                    let left_mtn = (-((u_norm + 0.76) / 0.46).powi(2)).exp() * 0.115;
+                    let mid_hill = (-((u_norm + 0.28) / 0.30).powi(2)).exp() * 0.072;
+                    let right_ridge = smoothstep(-0.05, 0.90, u_norm) * 0.036;
+                    let ridge_noise = (noise(u * 2.4 + 4.0, 1.5, 307) - 0.5) * 0.016;
+                    let hill_h = (0.018 + left_mtn + mid_hill + right_ridge + ridge_noise).max(0.012);
+                    let hill_top = horizon - hill_h;
+                    if v >= hill_top {
+                        let edge_soft = smoothstep(hill_top, hill_top + 0.018, v);
+                        let mist_down = smoothstep(hill_top, horizon, v);
+                        let crest_g = (g - 0.048).max(0.46);
+                        let hill_g = crest_g + (fog_lum - crest_g) * mist_down.powf(0.85);
+                        g += (hill_g - g) * edge_soft;
+                    }
+
+                    // Faint misty rectangular cabin / shack near horizon center (just left of utility pole).
+                    if (-0.005..0.068).contains(&u_norm) && (horizon - 0.044..horizon - 0.005).contains(&v) {
+                        g = g * 0.88 + 0.54 * 0.12;
+                        if (0.036..0.052).contains(&u_norm) && (horizon - 0.029..horizon - 0.019).contains(&v) {
+                            g = 0.79;
+                        }
+                    }
+
+                    // Soft horizon mist veil blending sky seamlessly into distant ground.
+                    let mist_band = smoothstep(horizon - 0.042, horizon, v);
+                    g += (fog_lum - g) * mist_band * 0.76;
+                    pix[row_off + px] = tint(g);
+                }
+            } else {
+                let dv = (v - horizon + 0.011).max(0.011);
+                let z = 0.42 / dv;
+                let fog = (1.0 - (-z * 0.165).exp()).clamp(0.0, 1.0);
+                let wz = z + walk_z;
+                let tex_z = (wz * 10.5).floor() as i32;
+                let stone_cell_z = (wz * 1.55).floor() as i32;
+                for px in 0..pw {
+                    let u = ((px as f32 + 0.5) / w - 0.5) * 2.0 * aspect;
+                    let wx = u * z * 1.35;
+                    let tex_x = (wx * 10.5).floor() as i32;
+                    let ps1_texel = (hash(tex_x, tex_z, 311) - 0.5) * 0.055;
+                    let soil_streaks = (noise(wx * 1.9, wz * 1.15, 313) - 0.5) * 0.130;
+                    let fine_soil = (noise(wx * 4.8, wz * 3.6, 315) - 0.5) * 0.060;
+
+                    let path_center = wx + 0.16;
+                    let rut1 = (-((path_center + 0.18) / 0.14).powi(2)).exp();
+                    let rut2 = (-((path_center - 0.18) / 0.14).powi(2)).exp();
+                    let path_wear = (rut1 + rut2) * 0.038 - smoothstep(0.65, 0.0, path_center.abs()) * 0.025;
+
+                    let stone_cell_x = (wx * 1.55).floor() as i32;
+                    let mut pebble = 0.0;
+                    if hash(stone_cell_x, stone_cell_z, 317) > 0.85 {
+                        let sx_c = (stone_cell_x as f32 + 0.25 + 0.5 * hash(stone_cell_x, stone_cell_z, 319)) / 1.55;
+                        let sz_c = (stone_cell_z as f32 + 0.25 + 0.5 * hash(stone_cell_x, stone_cell_z, 323)) / 1.55;
+                        let sd = ((wx - sx_c) / 0.095).hypot((wz - sz_c) / 0.095);
+                        if sd < 1.0 {
+                            pebble = (1.0 - sd * sd * 0.65) * 0.14;
+                        }
+                    }
+
+                    let edge_vig = (1.0 - (u / aspect).powi(2) * 0.22).clamp(0.72, 1.0);
+                    let ground_g = (0.395 + ps1_texel + soil_streaks + fine_soil + path_wear + pebble) * edge_vig;
+                    let g = ground_g + (fog_lum - ground_g) * fog;
+                    pix[row_off + px] = tint(g);
+                }
+            }
+        }
+
+        let blend_px = |pix: &mut [Rgb], ix: i32, iy: i32, col_rgb: Rgb, a: f32| {
+            if ix >= 0 && iy >= 0 && (ix as usize) < pw && (iy as usize) < ph {
+                let idx = iy as usize * pw + ix as usize;
+                pix[idx] = mix(pix[idx], col_rgb, a.clamp(0.0, 1.0));
+            }
+        };
+
+        let proj = |wx: f32, wy: f32, z: f32| -> (f32, f32) {
+            let inv_z = 1.0 / z.max(0.08);
+            let u = wx * inv_z / 1.35;
+            let v = horizon + (0.42 - wy * 0.42) * inv_z - 0.011;
+            let sx = (u / (2.0 * aspect) + 0.5) * w;
+            let sy = v * h;
+            (sx, sy)
+        };
+
+        // Clipped anti-aliased line drawer so off-screen endpoints (poles/fences exiting right edge)
+        // never lose resolution or vanish early inside the viewport!
+        let draw_line = |pix: &mut [Rgb], x0: f32, y0: f32, x1: f32, y1: f32, half_w: f32, col_rgb: Rgb, alpha: f32| {
+            let margin = half_w + 2.0;
+            let (mut t0, mut t1) = (0.0f32, 1.0f32);
+            let dx_l = x1 - x0;
+            let dy_l = y1 - y0;
+            let clips = [
+                (-dx_l, x0 + margin),
+                (dx_l, w + margin - x0),
+                (-dy_l, y0 + margin),
+                (dy_l, h + margin - y0),
+            ];
+            for (p, q) in clips {
+                if p.abs() < 1e-6 {
+                    if q < 0.0 {
+                        return;
+                    }
+                } else {
+                    let r = q / p;
+                    if p < 0.0 {
+                        if r > t1 {
+                            return;
+                        }
+                        if r > t0 {
+                            t0 = r;
+                        }
+                    } else {
+                        if r < t0 {
+                            return;
+                        }
+                        if r < t1 {
+                            t1 = r;
+                        }
+                    }
+                }
+            }
+            let ax0 = x0 + dx_l * t0;
+            let ay0 = y0 + dy_l * t0;
+            let ax1 = x0 + dx_l * t1;
+            let ay1 = y0 + dy_l * t1;
+            let steps = ((ax1 - ax0).hypot(ay1 - ay0).ceil() as i32).clamp(1, 240);
+            let r = half_w.ceil() as i32;
+            for s in 0..=steps {
+                let k = s as f32 / steps as f32;
+                let cx = ax0 + (ax1 - ax0) * k;
+                let cy = ay0 + (ay1 - ay0) * k;
+                let bx = cx.round() as i32;
+                let by = cy.round() as i32;
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        let d = ((bx + dx) as f32 - cx).hypot((by + dy) as f32 - cy);
+                        let cov = (half_w + 0.50 - d).clamp(0.0, 1.0);
+                        if cov > 0.01 {
+                            blend_px(pix, bx + dx, by + dy, col_rgb, alpha * cov);
+                        }
+                    }
+                }
+            }
+        };
+
+        // 2. Distant crooked poles / dead trees faintly visible on far right & left horizon.
+        for &(dx_w, dz_w, dh_w) in &[(-3.2f32, 14.5f32, 1.3f32), (5.2, 12.0, 1.55), (8.6, 13.5, 1.65)] {
+            let (bx, by) = proj(dx_w, 0.0, dz_w);
+            let (tx, ty) = proj(dx_w + 0.12, dh_w, dz_w);
+            draw_line(pix, bx, by, tx, ty, 0.38, tint(0.58), 0.55);
+            let (c1x, c1y) = proj(dx_w - 0.12, dh_w * 0.82, dz_w);
+            let (c2x, c2y) = proj(dx_w + 0.22, dh_w * 0.90, dz_w);
+            draw_line(pix, c1x, c1y, c2x, c2y, 0.35, tint(0.59), 0.48);
+        }
+
+        // 3. Weathered wooden fence posts + low broken planks along the right side (wx = 3.25).
+        // Continues all the way until fully past the right screen edge — NEVER pops out mid-frame!
+        let fence_step = 1.05f32;
+        let fence_off = walk_z.rem_euclid(fence_step);
+        let fence_wx = 3.25f32;
+        let mut prev_post_z: Option<f32> = None;
+        for k in (0..22).rev() {
+            let pid = ((walk_z / fence_step).floor() as i32) + k;
+            let z = 0.25 + k as f32 * fence_step - fence_off;
+            if !(0.22..=20.5).contains(&z) {
+                continue;
+            }
+            let fog = (1.0 - (-z * 0.15).exp()).clamp(0.0, 1.0);
+            let tilt = (hash(pid, 2, 329) - 0.5) * 0.11;
+            let post_h = 0.44 + 0.10 * hash(pid, 3, 331);
+            let col_f = mix(tint(0.20), fog_col, fog * 0.84);
+            let a_f = (1.0 - fog * 0.65).clamp(0.0, 1.0);
+            let (bx, by) = proj(fence_wx, 0.0, z);
+            let (tx, ty) = proj(fence_wx + tilt, post_h, z);
+            let rad = (1.35 / z).clamp(0.40, 2.2);
+
+            // Draw plank connecting previous farther post to this post (even if this post just passed the right edge!).
+            if let Some(z_prev) = prev_post_z {
+                if z < 8.5 && hash(pid, 7, 337) > 0.30 {
+                    let (p0x, p0y) = proj(fence_wx, 0.16, z_prev);
+                    let (p1x, p1y) = proj(fence_wx, 0.17, z);
+                    draw_line(pix, p0x, p0y, p1x, p1y, (rad * 1.35).clamp(0.42, 2.3), col_f, a_f * 0.92);
+                }
+            }
+            if bx <= w + 16.0 {
+                draw_line(pix, bx, by, tx, ty, rad, col_f, a_f);
+            }
+            prev_post_z = Some(z);
+        }
+
+        // 4. Tall wooden utility poles + T-crossbar + diagonal guy-wire + overhead catenary powerline!
+        // Poles stay 100% solid until they naturally exit past the right screen edge (z ≈ 0.70 on 16:9).
+        let pole_step = 11.2f32;
+        let pole_off = (walk_z + 3.4).rem_euclid(pole_step);
+        let pole_wx = 1.68f32;
+        let pole_h = 4.65f32;
+        let arm_y = pole_h - 0.22;
+        let arm_hw = 0.44f32;
+        let mut prev_wire_anchor: Option<(f32, f32, f32)> = None;
+
+        for k in (0..4).rev() {
+            let z = 0.20 + k as f32 * pole_step - pole_off;
+            if z < 0.26 {
+                // Closest wire sweeps smoothly from nearest visible pole up off the top-right screen edge!
+                if let Some((wx0, wy0, z0)) = prev_wire_anchor {
+                    let (edge_x, edge_y) = (w * 0.725, -h * 0.03);
+                    let w_fog = (1.0 - (-z0 * 0.095).exp()).clamp(0.0, 1.0);
+                    let wire_c = mix(tint(0.18), fog_col, w_fog * 0.62);
+                    let segs = 18;
+                    let mut lx = wx0;
+                    let mut ly = wy0;
+                    for si in 1..=segs {
+                        let u = si as f32 / segs as f32;
+                        let sag = 4.0 * u * (1.0 - u) * (h * 0.048);
+                        let nx = wx0 + (edge_x - wx0) * u;
+                        let ny = wy0 + (edge_y - wy0) * u + sag;
+                        draw_line(pix, lx, ly, nx, ny, 0.44, wire_c, 0.90);
+                        lx = nx;
+                        ly = ny;
+                    }
+                }
+                continue;
+            }
+
+            let fog = (1.0 - (-z * 0.105).exp()).clamp(0.0, 1.0);
+            let pole_col = mix(tint(0.20), fog_col, fog * 0.78);
+            let wire_col = mix(tint(0.19), fog_col, fog * 0.80);
+            let alpha_p = (1.0 - fog * 0.50).clamp(0.0, 1.0);
+
+            let (bx, by) = proj(pole_wx, 0.0, z);
+            let (tx, ty) = proj(pole_wx - 0.05, pole_h, z);
+            let (clx, cly) = proj(pole_wx - 0.05 - arm_hw, arm_y, z);
+            let (crx, cry) = proj(pole_wx - 0.05 + arm_hw, arm_y, z);
+            let rad = (2.8 / z).clamp(0.42, 2.4);
+
+            // Catenary powerline connecting farther pole to this pole's right crossbar tip
+            // (drawn even after this pole exits past the right edge so the overhead wire glides smoothly off-screen!).
+            if let Some((px0, py0, z0)) = prev_wire_anchor {
+                let z_mid = (z + z0) * 0.5;
+                let wf = (1.0 - (-z_mid * 0.115).exp()).clamp(0.0, 1.0);
+                let wc = mix(tint(0.19), fog_col, wf * 0.84);
+                let segs = 16;
+                let mut lx = px0;
+                let mut ly = py0;
+                for si in 1..=segs {
+                    let u = si as f32 / segs as f32;
+                    let sag_w = 4.0 * u * (1.0 - u) * 0.55;
+                    let wz_i = z0 + (z - z0) * u;
+                    let (nx, ny) = proj(pole_wx - 0.05 + arm_hw * 0.88, arm_y - sag_w, wz_i);
+                    draw_line(pix, lx, ly, nx, ny, 0.42, wc, (1.0 - wf * 0.70).clamp(0.0, 1.0));
+                    lx = nx;
+                    ly = ny;
+                }
+            }
+
+            if bx <= w + 24.0 {
+                draw_line(pix, bx, by, tx, ty, rad, pole_col, alpha_p);
+                draw_line(pix, clx, cly, crx, cry, (rad * 0.70).max(0.40), pole_col, alpha_p);
+                let (gx0, gy0) = proj(pole_wx - 0.22, arm_y - 0.06, z);
+                let (gx1, gy1) = proj(pole_wx - 0.66, 0.0, z);
+                draw_line(pix, gx0, gy0, gx1, gy1, 0.38, wire_col, alpha_p * 0.80);
+            }
+            prev_wire_anchor = Some((crx, cry, z));
+        }
+
+        // Helper for tapered limbs & pointed grass blades.
+        let draw_tapered = |pix: &mut [Rgb], x0: f32, y0: f32, x1: f32, y1: f32, r0: f32, r1: f32, c_in: Rgb, c_edge: Rgb, alpha: f32| {
+            let pad = r0.max(r1) + 1.2;
+            let min_x = (x0.min(x1) - pad).floor().max(0.0) as i32;
+            let max_x = (x0.max(x1) + pad).ceil().min(w - 1.0) as i32;
+            let min_y = (y0.min(y1) - pad).floor().max(0.0) as i32;
+            let max_y = (y0.max(y1) + pad).ceil().min(h - 1.0) as i32;
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len2 = (dx * dx + dy * dy).max(1e-5);
+            for iy in min_y..=max_y {
+                for ix in min_x..=max_x {
+                    let px_f = ix as f32 + 0.5;
+                    let py_f = iy as f32 + 0.5;
+                    let k = (((px_f - x0) * dx + (py_f - y0) * dy) / len2).clamp(0.0, 1.0);
+                    let cx_p = x0 + dx * k;
+                    let cy_p = y0 + dy * k;
+                    let rad = r0 + (r1 - r0) * k;
+                    let dist = (px_f - cx_p).hypot(py_f - cy_p);
+                    let cov = (rad + 0.45 - dist).clamp(0.0, 1.0);
+                    if cov > 0.01 {
+                        let edge = smoothstep(rad * 0.38, rad, dist);
+                        let c_px = mix(c_in, c_edge, edge * 0.65);
+                        blend_px(pix, ix, iy, c_px, cov * alpha);
+                    }
+                }
+            }
+        };
+
+        // 5. Pointed 3D PS1 grass tufts scrolling completely past the bottom edge (z_min = 0.30).
+        let z_period = 18.0f32;
+        let mut tufts: [(f32, i32); 132] = [(0.0, 0); 132];
+        for gi in 0..132i32 {
+            let z0 = hash(gi, 2, 347) * z_period;
+            let z = (z0 - walk_z).rem_euclid(z_period) + 0.30;
+            tufts[gi as usize] = (z, gi);
+        }
+        tufts.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        for &(z, gi) in &tufts {
+            if z > 16.8 {
+                continue;
+            }
+            let side = if gi % 2 == 0 { -1.0 } else { 1.0 };
+            let lane = 0.30 + hash(gi, 1, 349).powf(1.18) * 3.85;
+            let wx = -0.16 + side * lane;
+            let (gx, gy) = proj(wx, 0.0, z);
+            let bh = (0.24 + 0.22 * hash(gi, 3, 353)) * (h * 0.26) / z;
+            if gx < -14.0 || gx > w + 14.0 || gy < horizon * h || gy - bh > h + 4.0 {
+                continue;
+            }
+            let fog = (1.0 - (-z * 0.165).exp()).clamp(0.0, 1.0);
+            let a = (1.0 - fog * 0.80).clamp(0.0, 1.0);
+            let dark_blade = mix(tint(0.18), fog_col, fog * 0.88);
+            let mid_blade = mix(tint(0.39 + 0.07 * hash(gi, 4, 359)), fog_col, fog * 0.88);
+            let base_r = (0.95 / z).clamp(0.34, 1.25);
+
+            draw_line(pix, gx - base_r * 1.4, gy, gx + base_r * 1.4, gy, base_r * 0.65, dark_blade, a * 0.70);
+
+            let n_blades = 4 + (gi % 2);
+            for b in 0..n_blades {
+                let u_b = (b as f32 / (n_blades - 1) as f32) - 0.5;
+                let spread = u_b * 1.15 + (hash(gi, b + 10, 367) - 0.5) * 0.22;
+                let tip_x = gx + spread * bh * 0.82;
+                let tip_y = gy - bh * (0.65 + 0.38 * hash(gi, b + 20, 373));
+                let (c_in, c_ed) = if (b + gi) % 2 == 0 {
+                    (dark_blade, dark_blade)
+                } else {
+                    (mid_blade, dark_blade)
+                };
+                draw_tapered(pix, gx + u_b * base_r * 0.7, gy, tip_x, tip_y, base_r, 0.25, c_in, c_ed, a);
+            }
+        }
+
+        // 6. Foreground walking girl ("типуха") — true zero-slip stance/swing gait locked 1:1 to ground!
+        let cycle = (t / cycle_sec).fract();
+        let ph_walk = cycle * 2.0 * PI;
+        // Subtle natural vertical walk rhythm; minimal lateral sway so head & torso stay steady.
+        let bob = -((ph_walk * 2.0 - 0.4).sin()) * 0.0040;
+        let sway = (ph_walk - 0.2).sin() * 0.0010;
+        let step_l = ph_walk.sin();
+        let step_r = -step_l;
+
+        // Evaluate (z_foot, wy_lift, knee_bend, heel_roll) for a calm, natural walk cycle in [0..1).
+        // - Stance [0..stance_frac]: planted boot tracks ground at exact walk_speed (zero sliding).
+        // - Swing  [stance_frac..1]: boot lifts gently (~8cm), knee flexes softly, stride moves forward naturally.
+        let foot_state = |p: f32| -> (f32, f32, f32, f32) {
+            if p < stance_frac {
+                let u = p / stance_frac;
+                let z_f = z_front - (z_front - z_back) * u;
+                let cushion = (-((u - 0.20) / 0.16).powi(2)).exp() * 0.10;
+                let toe_off = smoothstep(0.75, 1.0, u);
+                let knee_bend = (cushion + toe_off * 0.18).clamp(0.0, 0.6);
+                let heel_roll = toe_off * 0.28;
+                let lift_wy = toe_off * 0.012;
+                (z_f, lift_wy, knee_bend, heel_roll)
+            } else {
+                let u = (p - stance_frac) / (1.0 - stance_frac);
+                let s = smoothstep(0.0, 1.0, u);
+                let z_f = z_back + (z_front - z_back) * s;
+                let flex_arc = (u * PI).sin().max(0.0);
+                let knee_bend = (0.14 * (1.0 - u) + flex_arc * 0.28).clamp(0.0, 0.42);
+                let lift_wy = flex_arc * 0.036;
+                let heel_roll = (0.20 * (1.0 - smoothstep(0.0, 0.35, u)) + flex_arc * 0.35).clamp(0.0, 0.50);
+                (z_f, lift_wy, knee_bend, heel_roll)
+            }
+        };
+
+        let left_f = foot_state(cycle);
+        let right_f = foot_state((cycle + 0.5).fract());
+
+        let cx_n = 0.432 + sway;
+        // Ground contact reference at mid-stance z = (z_front + z_back) * 0.5 = 0.97 -> v ≈ 0.857.
+        let z_mid = (z_front + z_back) * 0.5;
+        let feet_y = horizon + 0.42 / z_mid - 0.011;
+        let fig_h = 0.440;
+        let to_px = |nx: f32, ny: f32| -> (f32, f32) { (nx * w, ny * h) };
+        let sc = h * fig_h;
+
+        // Long soft cast shadow trailing from beneath her boots toward bottom-center-right.
+        let (fcx, fcy) = to_px(cx_n, feet_y - 0.006);
+        let sh_end_y = h + 2.0;
+        for iy in (fcy.floor() as i32)..(sh_end_y as i32) {
+            let py_f = iy as f32 + 0.5;
+            let k = ((py_f - fcy) / (h - fcy).max(1.0)).clamp(0.0, 1.0);
+            let scx = fcx + k * sc * 0.095;
+            let sh_hw = sc * (0.078 + 0.064 * k);
+            let a_row = (0.46 * (1.0 - k * 0.36)).clamp(0.0, 0.46);
+            let x0_i = (scx - sh_hw - 1.0).floor() as i32;
+            let x1_i = (scx + sh_hw + 1.0).ceil() as i32;
+            for ix in x0_i..=x1_i {
+                let d = ((ix as f32 + 0.5 - scx) / sh_hw).abs();
+                if d < 1.0 {
+                    let a = (1.0 - d * d) * a_row;
+                    blend_px(pix, ix, iy, tint(0.15), a);
+                }
+            }
+        }
+
+        // Key vertical landmarks along the figure:
+        let head_top = feet_y - fig_h + bob;
+        let neck_y = head_top + fig_h * 0.155;
+        let sh_y = head_top + fig_h * 0.195;
+        let waist_y = head_top + fig_h * 0.345;
+        let skirt_y = head_top + fig_h * 0.515;
+        let knee_base_y = head_top + fig_h * 0.720;
+
+        let hip_off = sc * 0.052 / w;
+        let sh_off = sc * 0.080 / w;
+
+        // Organic 3D-shaded limb helper with anatomical curve bulge, cylindrical overcast shading & subtle fabric/leather grain.
+        let draw_limb = |pix: &mut [Rgb], x0: f32, y0: f32, x1: f32, y1: f32, r0: f32, r1: f32, bulge: f32, c_lit: Rgb, c_sh: Rgb, tex_amp: f32, sheen: f32| {
+            let max_r = r0.max(r1) + bulge.max(0.0);
+            let pad = max_r + 1.5;
+            let min_x = (x0.min(x1) - pad).floor().max(0.0) as i32;
+            let max_x = (x0.max(x1) + pad).ceil().min(w - 1.0) as i32;
+            let min_y = (y0.min(y1) - pad).floor().max(0.0) as i32;
+            let max_y = (y0.max(y1) + pad).ceil().min(h - 1.0) as i32;
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len2 = (dx * dx + dy * dy).max(1e-5);
+            for iy in min_y..=max_y {
+                for ix in min_x..=max_x {
+                    let px_f = ix as f32 + 0.5;
+                    let py_f = iy as f32 + 0.5;
+                    let k = (((px_f - x0) * dx + (py_f - y0) * dy) / len2).clamp(0.0, 1.0);
+                    let cx_p = x0 + dx * k;
+                    let cy_p = y0 + dy * k;
+                    let rad = (r0 + (r1 - r0) * k + bulge * (k * PI).sin()).max(0.5);
+                    let dist = (px_f - cx_p).hypot(py_f - cy_p);
+                    let cov = (rad + 0.45 - dist).clamp(0.0, 1.0);
+                    if cov > 0.01 {
+                        // Cylindrical overcast light from upper-left + soft misty rim + fabric/leather texture.
+                        let nx = ((px_f - cx_p) / rad).clamp(-1.0, 1.0);
+                        let nz = (1.0 - nx * nx).max(0.0).sqrt();
+                        let lit = (0.28 + 0.52 * nz - 0.24 * nx).clamp(0.0, 1.0);
+                        let spec = if sheen > 0.0 {
+                            (-((nx + 0.26) / 0.28).powi(2)).exp() * sheen
+                        } else {
+                            0.0
+                        };
+                        let grain = (noise(px_f * 0.55, py_f * 0.55, 389) - 0.5) * tex_amp;
+                        let mut c_px = mix(c_sh, c_lit, (lit + grain).clamp(0.0, 1.0));
+                        if spec > 0.005 {
+                            c_px = mix(c_px, tint(0.42), spec.min(0.45));
+                        }
+                        blend_px(pix, ix, iy, c_px, cov);
+                    }
+                }
+            }
+        };
+
+        // Legs drawn back-to-front by real world depth z_foot with subtle, natural knee flexion!
+        let legs = [(-1.0f32, left_f), (1.0f32, right_f)];
+        let order = if left_f.0 > right_f.0 { [0, 1] } else { [1, 0] };
+        for li in order {
+            let (side, (z_f, lift_wy, knee_bend, heel_roll)) = legs[li];
+            let persp = (z_mid / z_f).clamp(0.88, 1.12);
+            let _foot_v_ground = horizon + 0.42 / z_f - 0.011;
+            let foot_v = horizon + (0.42 - lift_wy * 0.42) / z_f - 0.011;
+            let shade = (0.86 + 0.16 * (1.0 - (z_f - z_back) / (z_front - z_back))).clamp(0.82, 1.04);
+            let leg_light = tint(0.710 * shade);
+            let leg_shadow = tint(0.455 * shade);
+            let boot_lit = tint(0.155 * shade);
+            let boot_dark = tint(0.055 * shade);
+
+            // Rigid anatomical thigh/shin proportions: knee tracks midpoint of hip-to-foot smoothly
+            // so boots never stretch/compress like rubber or appear reverse-bent!
+            let hip_x_n = cx_n + side * hip_off;
+            let foot_x_n = cx_n + side * (hip_off * 0.72);
+            let knee_x_n = hip_x_n * 0.45 + foot_x_n * 0.55;
+            let knee_v = knee_base_y + (foot_v - feet_y) * 0.52;
+
+            let (hx, hy) = to_px(hip_x_n, skirt_y - 0.014);
+            let (kx, ky) = to_px(knee_x_n, knee_v);
+            let (ax, ay) = to_px(foot_x_n, foot_v - fig_h * 0.034 * persp);
+            let (bx, by) = to_px(foot_x_n, foot_v);
+            let _ = knee_bend;
+
+            // Curved thigh with soft 3D tights shading.
+            draw_limb(pix, hx, hy, kx, ky, sc * 0.040 * persp, sc * 0.028 * persp, sc * 0.004 * persp, leg_light, leg_shadow, 0.09, 0.0);
+            // Soft skirt hem shadow cast across upper thigh.
+            draw_line(pix, hx - sc * 0.035, hy + sc * 0.016, hx + sc * 0.035, hy + sc * 0.016, sc * 0.014, tint(0.28), 0.32);
+            // Shaped knee-high leather boot with natural calf curve & matte leather sheen.
+            draw_limb(pix, kx, ky - 0.4, ax, ay, sc * 0.029 * persp, sc * 0.021 * persp, sc * 0.004 * persp, boot_lit, boot_dark, 0.14, 0.22);
+            // Subtle leather boot cuff rim right below knee.
+            draw_line(pix, kx - sc * 0.025 * persp, ky, kx + sc * 0.025 * persp, ky, sc * 0.007 * persp, tint(0.19 * shade), 0.60);
+            // Clean rounded boot heel & sole.
+            let sole_c = mix(boot_dark, tint(0.038), heel_roll);
+            draw_limb(pix, ax, ay, bx, by, sc * 0.021 * persp, sc * 0.026 * persp, sc * 0.003 * persp, boot_lit, sole_c, 0.10, 0.12);
+        }
+
+        // Calm, relaxed arms hanging naturally along the sides with rounded 3D wool sleeves & fabric grain.
+        let coat_lit = tint(0.178);
+        let coat_dark = tint(0.064);
+        for (side, arm_st) in [(-1.0f32, step_r), (1.0f32, step_l)] {
+            let (sx0, sy0) = to_px(cx_n + side * (sh_off * 0.94), sh_y + fig_h * 0.018);
+            let elbow_x = cx_n + side * (sh_off * 1.24) + side * arm_st * 0.0012;
+            let cuff_x = cx_n + side * (sh_off * 1.28) + side * arm_st * 0.0022;
+            let elbow_y = head_top + fig_h * 0.345 - arm_st * 0.005 * fig_h;
+            let cuff_y = head_top + fig_h * 0.482 - arm_st * 0.011 * fig_h;
+            let (ex, ey) = to_px(elbow_x, elbow_y);
+            let (cx_c, cy_c) = to_px(cuff_x, cuff_y);
+            let (hx_h, hy_h) = to_px(cuff_x - side * 0.001, cuff_y + fig_h * 0.028);
+
+            // Subtle pale hand peeking below cuff.
+            let h_shade = 0.92 - arm_st * 0.08;
+            draw_limb(pix, cx_c, cy_c + 0.3, hx_h, hy_h, sc * 0.012, sc * 0.009, sc * 0.002, tint(0.66 * h_shade), tint(0.44 * h_shade), 0.08, 0.0);
+            // Organic rounded upper sleeve & forearm with subtle wool texture & elbow crease.
+            draw_limb(pix, sx0, sy0, ex, ey, sc * 0.026, sc * 0.021, sc * 0.004, coat_lit, coat_dark, 0.22, 0.05);
+            draw_limb(pix, ex, ey, cx_c, cy_c, sc * 0.021, sc * 0.019, sc * 0.003, coat_lit, coat_dark, 0.22, 0.05);
+        }
+
+        // Cinched black wool coat / pleated mini-dress with sloped shoulders, belt, soft pleats & fabric grain!
+        let (tcx, sh_py) = to_px(cx_n, sh_y);
+        let (_, wa_py) = to_px(cx_n, waist_y);
+        let (_, sk_py) = to_px(cx_n, skirt_y);
+        let top_i = (sh_py - sc * 0.026).floor() as i32;
+        let bot_i = (sk_py + sc * 0.032).ceil() as i32;
+        for iy in top_i..=bot_i {
+            let py_f = iy as f32 + 0.5;
+            let half_w = if py_f < wa_py {
+                let u = ((py_f - sh_py) / (wa_py - sh_py).max(1.0)).clamp(0.0, 1.0);
+                let curve = smoothstep(0.0, 1.0, u);
+                sc * (0.090 * (1.0 - curve) + 0.055 * curve)
+            } else {
+                let u = ((py_f - wa_py) / (sk_py - wa_py).max(1.0)).clamp(0.0, 1.0);
+                // Natural softly flared skirt silhouette (curved bell, not straight trapezoid).
+                sc * (0.055 + 0.055 * smoothstep(0.0, 1.0, u).powf(0.82))
+            };
+            let x_min = (tcx - half_w - 2.0).floor() as i32;
+            let x_max = (tcx + half_w + 2.0).ceil() as i32;
+            for ix in x_min..=x_max {
+                let dx_s = ix as f32 + 0.5 - tcx;
+                let dx = dx_s.abs();
+                let nx = (dx_s / half_w.max(1.0)).clamp(-1.0, 1.0);
+                // Anatomically sloped rounded shoulders (no flat horizontal box top!).
+                let shoulder_drop = nx * nx * sc * 0.038;
+                // Soft wavy pleated skirt hem (no ruler-straight box bottom!).
+                let pleat_phase = dx_s / (sc * 0.021);
+                let hem_wave = pleat_phase.cos() * sc * 0.008;
+                let hem_tilt = nx * (0.35 + step_l * 0.45);
+                let top_cov = smoothstep(sh_py + shoulder_drop - sc * 0.018, sh_py + shoulder_drop + 0.9, py_f);
+                let bot_cov = smoothstep(sk_py + hem_tilt + hem_wave + 0.9, sk_py + hem_tilt + hem_wave - 0.8, py_f);
+                let x_cov = (half_w + 0.45 - dx).clamp(0.0, 1.0);
+                let cov = x_cov * top_cov * bot_cov;
+                if cov > 0.01 {
+                    let y_norm = ((py_f - sh_py) / (sk_py - sh_py).max(1.0)).clamp(0.0, 1.0);
+                    // Cylindrical 3D back shading (lighter on left/center-back, darker on right & sides).
+                    let nz = (1.0 - nx * nx).max(0.0).sqrt();
+                    let cyl_lit = 0.25 + 0.48 * nz - 0.18 * nx;
+                    // Tailored waist belt band + soft shadow tucked right beneath belt.
+                    let belt = (-((y_norm - 0.46) / 0.055).powi(2)).exp();
+                    let under_belt_ao = (-((y_norm - 0.52) / 0.06).powi(2)).exp() * 0.28;
+                    // Vertical skirt pleats strongest below the waist, plus subtle upper-back cloth folds.
+                    let skirt_k = smoothstep(0.44, 0.82, y_norm);
+                    let pleat = 0.5 + 0.5 * pleat_phase.cos();
+                    let back_fold = (0.5 + 0.5 * (y_norm * 14.0 + nx * 3.0).sin()) * (1.0 - skirt_k) * 0.12;
+                    // Subtle wool/cloth micro-texture so the coat reads as real fabric, not flat plastic.
+                    let fabric = (noise(ix as f32 * 0.55, iy as f32 * 0.55, 397) - 0.5) * 0.22;
+                    let shade_k = (cyl_lit * (0.72 + 0.38 * pleat * skirt_k) + back_fold - under_belt_ao - belt * 0.22 + fabric).clamp(0.0, 1.0);
+                    let c_body = mix(coat_dark, coat_lit, shade_k);
+                    blend_px(pix, ix, iy, c_body, cov);
+                }
+            }
+        }
+
+        // Soft rounded scarf / dark wool collar wrapping around the neck.
+        let (ncx, ncy) = to_px(cx_n, neck_y + fig_h * 0.022);
+        draw_limb(
+            pix,
+            ncx - sc * 0.044,
+            ncy,
+            ncx + sc * 0.044,
+            ncy,
+            sc * 0.024,
+            sc * 0.024,
+            sc * 0.005,
+            tint(0.155),
+            tint(0.058),
+            0.24,
+            0.0,
+        );
+
+        // Layered dark bob hair from behind: rounded crown, fuller cheeks/sides, jagged wispy hem,
+        // subtle hair-strand sheen, and gentle sway on the tips (NO flat black circle or cheek rectangle!).
+        let (hcx, hcy) = to_px(cx_n, head_top + fig_h * 0.084);
+        let h_rx = sc * 0.072;
+        let h_ry = sc * 0.090;
+        let hair_sway = (ph_walk - 0.6).sin() * 0.035;
+        let min_hy = (hcy - h_ry - 2.0).floor() as i32;
+        let max_hy = (hcy + h_ry * 1.28 + 2.0).ceil() as i32;
+        let min_hx = (hcx - h_rx * 1.18 - 2.0).floor() as i32;
+        let max_hx = (hcx + h_rx * 1.18 + 2.0).ceil() as i32;
+        for iy in min_hy..=max_hy {
+            for ix in min_hx..=max_hx {
+                let ny = (iy as f32 + 0.5 - hcy) / h_ry;
+                // Gentle wind/walk sway only on the lower hanging tips of the bob.
+                let tip_k = smoothstep(0.10, 1.15, ny);
+                let nx = (ix as f32 + 0.5 - hcx) / h_rx - hair_sway * tip_k;
+
+                // Crown is rounded; lower sides widen slightly like a real layered bob, then tuck in at the nape.
+                let side_w = if ny < 0.0 {
+                    (1.0 - ny * ny).max(0.0).sqrt()
+                } else {
+                    1.02 + 0.07 * (ny * 2.2).sin().max(0.0) - 0.24 * smoothstep(0.55, 1.18, ny)
+                };
+                // Uneven wispy hair-lock bottom contour (slightly longer side locks framing the neck!).
+                let side_framing = smoothstep(0.35, 0.92, nx.abs()) * 0.22;
+                let lock_wave = (nx * 9.5 + 0.7).sin() * 0.075 + (nx * 19.0 - 0.4).cos() * 0.04;
+                let bot_edge = 0.88 + side_framing + lock_wave;
+
+                let in_top = if ny < 0.0 {
+                    (1.05 - nx.hypot(ny)).clamp(0.0, 1.0) / 0.08
+                } else {
+                    let x_cov = ((side_w + 0.06 - nx.abs()) / 0.09).clamp(0.0, 1.0);
+                    let b_cov = ((bot_edge + 0.06 - ny) / 0.09).clamp(0.0, 1.0);
+                    x_cov * b_cov
+                };
+                if in_top > 0.01 {
+                    // Subtle vertical hair strands + soft matte crown sheen + darker underside near tips.
+                    let strand = 0.5 + 0.5 * (nx * 15.0 + (ny * 2.6).sin() * 0.5).cos();
+                    let halo = (-((ny + 0.26) / 0.24).powi(2)).exp() * (1.0 - nx * nx * 0.45).max(0.0);
+                    let tip_ao = 1.0 - smoothstep(0.45, 1.10, ny) * 0.35;
+                    let rim = smoothstep(0.75, 1.02, nx.abs()) * 0.14;
+                    let luma = (0.058 + halo * (0.055 + 0.032 * strand) + strand * 0.022 + rim) * tip_ao;
+                    blend_px(pix, ix, iy, tint(luma), in_top.min(1.0));
+                }
+            }
+        }
+
+        // 7. Pack 1-to-1 into 24-bit half-block terminal cells ('▀') at full native preset resolution!
+        out.reserve(cols * rows);
+        for ry in 0..rows {
+            let r_top = (ry * 2) * pw;
+            let r_bot = (ry * 2 + 1) * pw;
+            for rx in 0..cols {
+                out.push(cell('▀', pix[r_top + rx], pix[r_bot + rx]));
+            }
+        }
+    });
+}
+
+thread_local! {
+    static CR_PIX: std::cell::RefCell<Vec<Rgb>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn creation_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
+    // Creation of Adam chiaroscuro hands on pitch-black void with living animations:
+    // 1. Slow breathing reach: both hands float gently & draw closer on a calm cycle.
+    // 2. Micro-articulation: Adam's drooping fingers subtly lift/settle; God's reach stays poised.
+    // 3. Divine spark arc + ambient golden dust motes jumping the gap at peak reach or on bass hits,
+    //    casting warm inverse-square chiaroscuro rim light across both fingertips & knuckles!
+    let pw = cols.max(1);
+    let ph = (rows * 2).max(2);
+    let w = pw as f32;
+    let h = ph as f32;
+    let aspect = (w / h).max(0.6);
+    let t = c.t;
+    let click_p = c.click_pulse;
+    let bass = (c.bass + click_p * 1.1).clamp(0.0, 1.4);
+    let base_bg = bgo((0.004, 0.004, 0.005));
+
+    // Calm cycle (~5.4s): reach approaches peak at u ~ 0.5, igniting a gentle spark; bass or desktop click surges spark!
+    let cycle = (t * 1.15).sin(); // [-1..1]
+    let reach = 0.5 + 0.5 * cycle; // [0..1]
+    let idle_spark = smoothstep(0.72, 0.99, reach).powf(1.5) * 0.72;
+    let spark_power = (idle_spark + bass * 0.95).clamp(0.0, 1.55);
+
+    // Subtle floating motion + micro-reach toward center (keeps authentic wide gap at rest).
+    let l_reach_x = (reach - 0.5) * 0.055 + bass * 0.025;
+    let l_float_y = (t * 0.92).sin() * 0.018;
+    let r_reach_x = -(reach - 0.5) * 0.052 - bass * 0.025;
+    let r_float_y = (t * 0.92 + 0.55).sin() * 0.015;
+    let flex_l = (t * 1.15 - 0.35).sin() * 0.012;
+
+    // Spark theme color (warm Renaissance gold by default, tintable via custom ink!).
+    let spark_col: Rgb = if c.custom { c.ink } else { (1.0, 0.78, 0.44) };
+    let spark_core: Rgb = mix(spark_col, (1.0, 0.97, 0.88), 0.75);
+
+    // Distance to tapered rounded capsule + closest normalized parameter `k` along bone.
+    #[inline(always)]
+    fn sd_taper_cap(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, ra: f32, rb: f32) -> f32 {
+        let abx = bx - ax;
+        let aby = by - ay;
+        let len2 = (abx * abx + aby * aby).max(1e-6);
+        let k = (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0);
+        let cx = ax + abx * k;
+        let cy = ay + aby * k;
+        let r = ra + (rb - ra) * k;
+        (px - cx).hypot(py - cy) - r
+    }
+
+    // Smooth-union with depth tag: returns (sdf_dist, z_height_hint)
+    #[inline(always)]
+    fn smin_d(a: f32, b: f32, k: f32) -> f32 {
+        let h = (0.5 + 0.5 * (b - a) / k).clamp(0.0, 1.0);
+        b + (a - b) * h - k * h * (1.0 - h)
+    }
+
+    let edge_ext = aspect + 0.45;
+    let tip_lx = -0.34 + l_reach_x;
+    let tip_ly = 0.095 + l_float_y - flex_l * 0.8;
+    let tip_rx = 0.33 + r_reach_x;
+    let tip_ry = -0.026 + r_float_y;
+
+    // Sculpted Left Hand (Adam): warm golden-ochre Renaissance lighting from top-left-front.
+    let eval_left = |px: f32, py: f32| -> (f32, f32) {
+        let ox = px - l_reach_x;
+        let oy = (py - l_float_y) * 0.82; // slightly fuller vertical proportion
+        // Forearm entering from lower-left -> arched wrist -> dorsal hand crest.
+        let arm = sd_taper_cap(ox, oy, -edge_ext, 0.068, -0.96, 0.012, 0.092, 0.072);
+        let wrist = sd_taper_cap(ox, oy, -1.02, 0.014, -0.78, -0.016, 0.072, 0.070);
+        let palm = sd_taper_cap(ox, oy, -0.82, -0.020, -0.62, 0.008, 0.072, 0.052);
+
+        // Top silhouette finger (furthest index/middle finger arched & lazily drooping).
+        let f_top1 = sd_taper_cap(ox, oy, -0.65, -0.030, -0.50, -0.002 - flex_l * 0.4, 0.027, 0.020);
+        let f_top2 = sd_taper_cap(ox, oy, -0.50, -0.002 - flex_l * 0.4, -0.34, 0.078 - flex_l * 0.7, 0.020, 0.011);
+        let f_top = smin_d(f_top1, f_top2, 0.018);
+
+        // Foreground drooping middle & ring fingers (staggered slightly below, rich warm shadows between).
+        let f_mid1 = sd_taper_cap(ox, oy, -0.67, -0.006, -0.53, 0.028 - flex_l * 0.2, 0.025, 0.018);
+        let f_mid2 = sd_taper_cap(ox, oy, -0.53, 0.028 - flex_l * 0.2, -0.43, 0.086 - flex_l * 0.4, 0.018, 0.011);
+        let f_mid = smin_d(f_mid1, f_mid2, 0.016);
+
+        let f_ring = sd_taper_cap(ox, oy, -0.70, 0.022, -0.51, 0.088, 0.022, 0.012);
+        // Relaxed thumb curving forward & slightly downward beneath the palm.
+        let thumb1 = sd_taper_cap(ox, oy, -0.86, 0.030, -0.69, 0.062, 0.031, 0.022);
+        let thumb2 = sd_taper_cap(ox, oy, -0.69, 0.062, -0.57, 0.084, 0.021, 0.013);
+        let thumb = smin_d(thumb1, thumb2, 0.015);
+
+        let mut d = smin_d(arm, wrist, 0.045);
+        d = smin_d(d, palm, 0.042);
+        d = smin_d(d, f_top, 0.026);
+        d = smin_d(d, f_mid, 0.022);
+        d = smin_d(d, f_ring, 0.020);
+        d = smin_d(d, thumb, 0.024);
+
+        let crease_mid = (1.0 - (f_mid - f_top).abs() / 0.024).clamp(0.0, 1.0);
+        let crease_th = (1.0 - (thumb - palm).abs() / 0.028).clamp(0.0, 1.0);
+        let ao = (1.0 - crease_mid * 0.48 - crease_th * 0.42).clamp(0.32, 1.0);
+        (d, ao)
+    };
+
+    // Sculpted Right Hand (God): pale alabaster/ivory chiaroscuro light, crisp pointing index + curled fingers!
+    let eval_right = |px: f32, py: f32| -> (f32, f32) {
+        let ox = px - r_reach_x;
+        let oy = (py - r_float_y) * 0.82;
+        // Forearm entering smoothly from off-screen right -> slender wrist -> palm.
+        let arm = sd_taper_cap(ox, oy, edge_ext, -0.024, 0.94, -0.022, 0.076, 0.058);
+        let wrist = sd_taper_cap(ox, oy, 0.98, -0.022, 0.72, -0.018, 0.058, 0.054);
+        let palm = sd_taper_cap(ox, oy, 0.78, -0.016, 0.62, -0.010, 0.056, 0.038);
+
+        // Iconic straight extended index finger pointing steadily across the void!
+        let idx1 = sd_taper_cap(ox, oy, 0.72, -0.022, 0.52, -0.021, 0.025, 0.018);
+        let idx2 = sd_taper_cap(ox, oy, 0.52, -0.021, 0.33, -0.021, 0.018, 0.011);
+        let idx_f = smin_d(idx1, idx2, 0.016);
+
+        // Thumb tucked subtly underneath index base.
+        let thumb = sd_taper_cap(ox, oy, 0.76, 0.0, 0.54, 0.012, 0.022, 0.014);
+
+        // Graceful curled middle, ring & pinky fingers leaving clear black negative-space gap under index!
+        let mid1 = sd_taper_cap(ox, oy, 0.72, 0.008, 0.60, 0.054, 0.022, 0.017);
+        let mid2 = sd_taper_cap(ox, oy, 0.60, 0.054, 0.56, 0.102, 0.017, 0.012);
+        let mid_f = smin_d(mid1, mid2, 0.014);
+
+        let ring1 = sd_taper_cap(ox, oy, 0.80, 0.015, 0.70, 0.068, 0.022, 0.016);
+        let ring2 = sd_taper_cap(ox, oy, 0.70, 0.068, 0.65, 0.110, 0.016, 0.011);
+        let ring_f = smin_d(ring1, ring2, 0.013);
+
+        let pinky = sd_taper_cap(ox, oy, 0.88, 0.018, 0.78, 0.090, 0.025, 0.014);
+
+        let mut d = smin_d(arm, wrist, 0.038);
+        d = smin_d(d, palm, 0.034);
+        d = smin_d(d, idx_f, 0.020);
+        d = smin_d(d, thumb, 0.015);
+        d = smin_d(d, mid_f, 0.018);
+        d = smin_d(d, ring_f, 0.016);
+        d = smin_d(d, pinky, 0.018);
+
+        let under_idx = (1.0 - (idx_f - mid_f).abs() / 0.032).clamp(0.0, 1.0);
+        let curl_shadow = smoothstep(0.02, 0.10, oy);
+        let ao = (1.0 - under_idx * 0.45 - curl_shadow * 0.25).clamp(0.32, 1.0);
+        (d, ao)
+    };
+
+    CR_PIX.with_borrow_mut(|pix| {
+        pix.resize(pw * ph, base_bg);
+
+        let px_aa = (2.4 / h).max(0.008);
+        let eps = (1.6 / h).max(0.006);
+
+        // Precompute jagged electric arc control points between the two fingertips when active!
+        let mut arc_pts = [(0.0f32, 0.0f32); 13];
+        let arc_tick = (t * 28.0) as u32;
+        for ai in 0..=12 {
+            let u = ai as f32 / 12.0;
+            let env = (u * PI).sin();
+            let jitter_x = (hash(ai as i32, 17, arc_tick) - 0.5) * 0.028 * env;
+            let jitter_y = (hash(ai as i32, 31, arc_tick) - 0.5) * (0.065 + 0.075 * bass) * env
+                + (u * 7.0 - t * 9.0).sin() * 0.014 * env;
+            arc_pts[ai] = (
+                tip_lx + (tip_rx - tip_lx) * u + jitter_x,
+                tip_ly + (tip_ry - tip_ly) * u + jitter_y,
+            );
+        }
+
+        for py in 0..ph {
+            let sy = ((py as f32 + 0.5) / h - 0.5) * 2.0;
+            let row_off = py * pw;
+            let in_hand_y = (-0.28..=0.30).contains(&sy);
+
+            for px in 0..pw {
+                let sx = ((px as f32 + 0.5) / w - 0.5) * 2.0 * aspect;
+
+                // Soft atmospheric divine glow & spark bounce-light centered between fingertips.
+                let mx = (tip_lx + tip_rx) * 0.5;
+                let my = (tip_ly + tip_ry) * 0.5;
+                let center_d2 = (sx - mx) * (sx - mx) + (sy - my) * (sy - my);
+                let aura_glow = (-center_d2 * (8.5 - 4.0 * spark_power.min(1.0))).exp()
+                    * (0.045 + 0.22 * spark_power);
+                let mut bg = mix(base_bg, spark_col, aura_glow);
+
+                // Left hand (Adam) SDF + 3D chiaroscuro shading inside tight horizontal bounding box.
+                if in_hand_y && sx < -0.26 {
+                    let (d, ao) = eval_left(sx, sy);
+                    if d < px_aa {
+                        let cov = smoothstep(px_aa, -px_aa * 0.7, d);
+                        let gx = eval_left(sx + eps, sy).0 - d;
+                        let gy = eval_left(sx, sy + eps).0 - d;
+                        let nz = (1.0 - (gx * gx + gy * gy) / (eps * eps)).max(0.04).sqrt() * eps;
+                        let n_len = (gx * gx + gy * gy + nz * nz).sqrt().max(1e-6);
+                        let (nx, ny, nzz) = (gx / n_len, gy / n_len, nz / n_len);
+
+                        // Warm Renaissance top-left studio lighting + rich sienna/ochre subsurface shadows.
+                        let key = (nx * -0.28 + ny * -0.78 + nzz * 0.56).clamp(0.0, 1.0);
+                        let top_rim = smoothstep(0.15, -0.82, ny) * 0.28;
+                        let skin_tex = 1.0 + (noise(sx * 24.0, sy * 24.0, 503) - 0.5) * 0.05;
+                        let shade = ((key * 0.82 + top_rim + 0.06) * ao * skin_tex).clamp(0.0, 1.0);
+
+                        // Authentic warm amber-ochre Renaissance palette matching Adam's hand in the photo!
+                        let c_shadow: Rgb = (0.12, 0.075, 0.032);
+                        let c_mid: Rgb = (0.64, 0.45, 0.22);
+                        let c_hi: Rgb = (0.94, 0.80, 0.53);
+                        let mut skin = if shade < 0.48 {
+                            mix(c_shadow, c_mid, shade / 0.48)
+                        } else {
+                            mix(c_mid, c_hi, (shade - 0.48) / 0.52)
+                        };
+                        // Dynamic spark rim-light illuminating Adam's fingertip & upper knuckles!
+                        let d_tip = (sx - tip_lx).hypot(sy - tip_ly);
+                        let tip_lit = (-d_tip * 5.2).exp() * (0.28 + 0.65 * spark_power) * (0.45 + 0.55 * nx.max(0.0));
+                        skin = mix(skin, spark_core, tip_lit.clamp(0.0, 0.85));
+                        bg = mix(bg, skin, cov);
+                    }
+                } else if in_hand_y && sx > 0.25 {
+                    // Right hand (God) SDF + pale alabaster chiaroscuro shading inside right bounding box.
+                    let (d, ao) = eval_right(sx, sy);
+                    if d < px_aa {
+                        let cov = smoothstep(px_aa, -px_aa * 0.7, d);
+                        let gx = eval_right(sx + eps, sy).0 - d;
+                        let gy = eval_right(sx, sy + eps).0 - d;
+                        let nz = (1.0 - (gx * gx + gy * gy) / (eps * eps)).max(0.04).sqrt() * eps;
+                        let n_len = (gx * gx + gy * gy + nz * nz).sqrt().max(1e-6);
+                        let (nx, ny, nzz) = (gx / n_len, gy / n_len, nz / n_len);
+
+                        // Crisp pale ivory top-front studio light + cool warm-taupe shadows between curled fingers.
+                        let key = (nx * 0.22 + ny * -0.76 + nzz * 0.61).clamp(0.0, 1.0);
+                        let top_rim = smoothstep(0.10, -0.84, ny) * 0.26;
+                        let skin_tex = 1.0 + (noise(sx * 24.0, sy * 24.0, 509) - 0.5) * 0.05;
+                        let shade = ((key * 0.84 + top_rim + 0.08) * ao * skin_tex).clamp(0.0, 1.0);
+
+                        // Authentic pale ivory-peach alabaster palette matching God's hand in the photo!
+                        let c_shadow: Rgb = (0.14, 0.105, 0.082);
+                        let c_mid: Rgb = (0.68, 0.56, 0.45);
+                        let c_hi: Rgb = (0.98, 0.94, 0.88);
+                        let mut skin = if shade < 0.46 {
+                            mix(c_shadow, c_mid, shade / 0.46)
+                        } else {
+                            mix(c_mid, c_hi, (shade - 0.46) / 0.54)
+                        };
+                        let d_tip = (sx - tip_rx).hypot(sy - tip_ry);
+                        let tip_lit = (-d_tip * 5.2).exp() * (0.28 + 0.65 * spark_power) * (0.45 + 0.55 * (-nx).max(0.0));
+                        skin = mix(skin, spark_core, tip_lit.clamp(0.0, 0.85));
+                        bg = mix(bg, skin, cov);
+                    }
+                }
+
+                // Subtle electric spark filament arcing across the gap between fingertips!
+                if spark_power > 0.08 && sx >= tip_lx - 0.18 && sx <= tip_rx + 0.18 && (-0.25..=0.28).contains(&sy) {
+                    let mut min_arc_d = 10.0f32;
+                    for si in 0..12 {
+                        let (ax, ay) = arc_pts[si];
+                        let (bx, by) = arc_pts[si + 1];
+                        let abx = bx - ax;
+                        let aby = by - ay;
+                        let len2 = (abx * abx + aby * aby).max(1e-6);
+                        let k = (((sx - ax) * abx + (sy - ay) * aby) / len2).clamp(0.0, 1.0);
+                        let dist = (sx - (ax + abx * k)).hypot(sy - (ay + aby * k));
+                        if dist < min_arc_d {
+                            min_arc_d = dist;
+                        }
+                    }
+                    let core = (-min_arc_d * min_arc_d * 9500.0).exp() * spark_power;
+                    let halo = (-min_arc_d * 26.0).exp() * 0.42 * spark_power;
+                    bg = mix(bg, spark_col, halo.clamp(0.0, 0.85));
+                    bg = mix(bg, spark_core, core.clamp(0.0, 1.0));
+                }
+
+                // Golden expanding shockwave ring from desktop click!
+                if click_p > 0.01 && c.click_t < 1.1 {
+                    let cd = (sx - c.click_x * aspect).hypot(sy - c.click_y);
+                    let r_w = c.click_t * 1.45;
+                    let wave = (-((cd - r_w) / 0.045).powi(2)).exp() * click_p * 0.65;
+                    if wave > 0.01 {
+                        bg = mix(bg, spark_core, wave.clamp(0.0, 0.75));
+                    }
+                }
+
+                pix[row_off + px] = bg;
+            }
+        }
+
+        // Gentle floating chiaroscuro stardust / golden ember motes rising in & around the gap!
+        let n_motes = 28;
+        for mi in 0..n_motes {
+            let phase = (t * (0.14 + 0.12 * hash(mi, 1, 521)) + hash(mi, 2, 523)).fract();
+            let mx_s = (hash(mi, 3, 527) - 0.5) * 0.95 + (t * 0.9 + mi as f32).sin() * 0.04;
+            let my_s = 0.28 - phase * 0.56;
+            let sx_p = ((mx_s / (2.0 * aspect) + 0.5) * w).round() as i32;
+            let sy_p = ((my_s * 0.5 + 0.5) * h).round() as i32;
+            let life = (phase * PI).sin();
+            let bright = (0.38 + 0.62 * spark_power) * life;
+            if sx_p >= 0 && sy_p >= 0 && (sx_p as usize) < pw && (sy_p as usize) < ph {
+                let idx = sy_p as usize * pw + sx_p as usize;
+                pix[idx] = mix(pix[idx], spark_core, bright.clamp(0.0, 0.95));
+            }
+        }
+
+        // Pack into 24-bit half-block terminal cells ('▀').
+        out.reserve(cols * rows);
+        for ry in 0..rows {
+            let r_top = (ry * 2) * pw;
+            let r_bot = (ry * 2 + 1) * pw;
+            for rx in 0..cols {
+                out.push(cell('▀', pix[r_top + rx], pix[r_bot + rx]));
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1274,17 +2954,23 @@ mod tests {
     fn shapes_hit_and_stay_fast() {
         let mut buf = TerminalBuffer::new(144, 62);
         for id in [
-            "donut",
-            "skull",
-            "globe",
-            "cube",
-            "pipes",
-            "bars",
+            "creation",
+            "crimsoneye",
+            "eye",
+            "fogwalk",
+            "blackhole",
+            "galaxy",
+            "aurora",
+            "stars",
             "fire",
             "lava",
             "aquarium",
-            "blackhole",
+            "bars",
             "wave",
+            "pipes",
+            "globe",
+            "donut",
+            "cube",
             "sysmon",
         ] {
             let i = index_of_id(id).unwrap();

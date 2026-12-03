@@ -1601,8 +1601,25 @@ impl GdiRenderer {
                 let c0 = ((irc.left - origin_x).div_euclid(cw)).clamp(0, cols as i32) as usize;
                 let c1 = (((irc.right - origin_x + cw - 1).div_euclid(cw)).max(0) as usize).min(cols);
                 let cells_dirty = (r0..r1).any(|r| {
-                    buf.dirty_rows.get(r).copied().unwrap_or(false)
-                        && (c0..c1).any(|c| buf.cells[r * cols + c] != self.prev_cells[sidx][r * cols + c])
+                    if !buf.dirty_rows.get(r).copied().unwrap_or(false) {
+                        return false;
+                    }
+                    let row_off = r * cols;
+                    let prev_row = &self.prev_cells[sidx][row_off..row_off + cols];
+                    let cur_row = &buf.cells[row_off..row_off + cols];
+                    let mut first_diff = None;
+                    let mut last_diff = 0usize;
+                    for c in 0..cols {
+                        if cur_row[c] != prev_row[c] {
+                            if first_diff.is_none() {
+                                first_diff = Some(c);
+                            }
+                            last_diff = c + 1;
+                        }
+                    }
+                    // The row draw loop below paints the full [first_diff..last_diff) span;
+                    // if that span crosses [c0..c1), the island pixels will be overwritten and MUST redraw!
+                    first_diff.is_some_and(|fd| fd < c1 && last_diff > c0)
                 });
                 if island_dirty || cells_dirty || self.island_anim[sidx].alpha <= 0.01 {
                     island_under_dirty = true;

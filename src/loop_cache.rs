@@ -42,17 +42,15 @@ pub struct RamLoopCache {
     last_tick_at: Option<Instant>,
     active_elapsed_ms: u32,
     target_duration_ms: u32,
-    is_flower: bool,
     peak_non_blank: usize,
     total_bytes: usize,
 }
 
-fn loop_spec(path: &Path) -> Option<(u32, bool)> {
+fn loop_spec(path: &Path) -> Option<u32> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     match name.as_str() {
-        "flower.bat" => Some((10_400, true)),
-        "canal_breeze.bat" => Some((12_000, false)),
-        "lofi_rain_room.bat" => Some((12_000, false)),
+        "canal_breeze.bat" => Some(12_000),
+        "lofi_rain_room.bat" => Some(12_000),
         _ => None,
     }
 }
@@ -75,7 +73,6 @@ impl RamLoopCache {
             last_tick_at: None,
             active_elapsed_ms: 0,
             target_duration_ms: 0,
-            is_flower: false,
             peak_non_blank: 0,
             total_bytes: 0,
         }
@@ -94,7 +91,7 @@ impl RamLoopCache {
 
     pub fn reset_for_script(&mut self, path: &Path, cols: usize, rows: usize, fps: u32) {
         self.disable();
-        let Some((dur_ms, is_flower)) = loop_spec(path) else {
+        let Some(dur_ms) = loop_spec(path) else {
             return;
         };
         self.state = LoopState::Recording;
@@ -102,7 +99,6 @@ impl RamLoopCache {
         self.rows = rows;
         self.fps = fps;
         self.target_duration_ms = dur_ms;
-        self.is_flower = is_flower;
         self.active_elapsed_ms = 0;
         self.peak_non_blank = 0;
         self.loop_duration_ms = 0;
@@ -175,11 +171,7 @@ impl RamLoopCache {
         self.active_elapsed_ms = self.active_elapsed_ms.saturating_add(dt);
         self.peak_non_blank = self.peak_non_blank.max(non_blank);
 
-        let flower_reset = self.is_flower
-            && self.active_elapsed_ms >= 9_500
-            && self.peak_non_blank >= 200
-            && non_blank <= 45;
-        if flower_reset || self.active_elapsed_ms >= self.target_duration_ms {
+        if self.active_elapsed_ms >= self.target_duration_ms {
             return self.finalize();
         }
 
