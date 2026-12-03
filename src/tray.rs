@@ -121,10 +121,10 @@ pub fn scan_bat_scripts(app_wallpapers_dir: &Path) -> Vec<PathBuf> {
 }
 
 pub fn pick_and_import_wallpaper(hwnd: HWND, wallpapers_dir: &Path, lang: Lang) -> Option<PathBuf> {
-    let filter = to_wide("Images, GIF & Scripts (*.png;*.jpg;*.gif;*.bmp;*.webp;*.bat)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.tif;*.tiff;*.bat\0All files (*.*)\0*.*\0");
+    let filter = to_wide("Images, GIF, MP4 & Scripts (*.png;*.jpg;*.gif;*.mp4;*.webm;*.bat)\0*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp;*.tif;*.tiff;*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.wmv;*.avi;*.bat\0All files (*.*)\0*.*\0");
     let title = to_wide(match lang {
-        Lang::Ru => "Выберите картинку, GIF или .bat обои",
-        Lang::En => "Select image, GIF or .bat wallpaper",
+        Lang::Ru => "Выберите картинку, GIF, MP4 или .bat обои",
+        Lang::En => "Select image, GIF, MP4 or .bat wallpaper",
     });
     let mut file_buf = vec![0u16; 4096];
 

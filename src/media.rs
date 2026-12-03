@@ -3,8 +3,23 @@ use std::ffi::c_void;
 use std::mem::{size_of, transmute, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::thread::JoinHandle;
 
+use windows::core::PCWSTR;
+use windows::Win32::Media::MediaFoundation::{
+    IMFMediaType, IMFSample, IMFSourceReader, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Video, MFStartup, MFVideoFormat_RGB32,
+    MFSTARTUP_NOSOCKET, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+    MF_PD_DURATION, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+    MF_SOURCE_READERF_ERROR, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE, MF_VERSION,
+};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    COINIT_MULTITHREADED,
+};
 use windows_sys::Win32::Foundation::HMODULE;
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -14,7 +29,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 use crate::terminal::{Cell, TerminalBuffer, rgb};
 
-pub fn is_media_file(path: &Path) -> bool {
+pub fn is_image_file(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
@@ -24,33 +39,88 @@ pub fn is_media_file(path: &Path) -> bool {
     )
 }
 
+pub fn is_video_file(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4" | "m4v" | "mov" | "mkv" | "webm" | "wmv" | "avi"
+    )
+}
+
+pub fn is_media_file(path: &Path) -> bool {
+    is_image_file(path) || is_video_file(path)
+}
+
 pub struct MediaFrame {
     pub rgb: Vec<u8>, // width * height * 3
     pub delay_ms: u32,
 }
 
+struct MediaFrames {
+    frames: Vec<MediaFrame>,
+    total_ms: u32,
+    complete: bool,
+}
+
 pub struct DecodedMedia {
     pub width: usize,
     pub height: usize,
-    pub frames: Vec<MediaFrame>,
-    pub total_ms: u32,
+    state: RwLock<MediaFrames>,
+    cancelled: Arc<AtomicBool>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DecodedMedia {
-    pub fn frame_at(&self, t_sec: f32) -> &MediaFrame {
-        if self.frames.len() <= 1 || self.total_ms == 0 {
-            return &self.frames[0];
+    fn from_static(width: usize, height: usize, frames: Vec<MediaFrame>, total_ms: u32) -> Self {
+        Self {
+            width,
+            height,
+            state: RwLock::new(MediaFrames {
+                frames,
+                total_ms,
+                complete: true,
+            }),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
         }
-        let ms = ((t_sec.max(0.0) * 1000.0) as u64 % self.total_ms as u64) as u32;
-        let mut acc = 0u32;
-        for f in &self.frames {
-            acc = acc.saturating_add(f.delay_ms);
-            if ms < acc {
-                return f;
+    }
+
+    fn cancel_and_join(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Ok(mut w) = self.worker.lock() {
+            if let Some(handle) = w.take() {
+                let _ = handle.join();
             }
         }
-        &self.frames[0]
     }
+}
+
+impl Drop for DecodedMedia {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+fn pick_frame(state: &MediaFrames, t_sec: f32) -> &MediaFrame {
+    if state.frames.len() <= 1 || state.total_ms == 0 {
+        return &state.frames[0];
+    }
+    let t_ms = (t_sec.max(0.0) * 1000.0) as u64;
+    let ms = if state.complete {
+        (t_ms % state.total_ms as u64) as u32
+    } else {
+        t_ms.min(state.total_ms.saturating_sub(1) as u64) as u32
+    };
+    let mut acc = 0u32;
+    for f in &state.frames {
+        acc = acc.saturating_add(f.delay_ms);
+        if ms < acc {
+            return f;
+        }
+    }
+    &state.frames[0]
 }
 
 #[repr(C)]
@@ -144,8 +214,13 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, Option<Arc<DecodedMedia>>>> {
 }
 
 pub fn invalidate(path: &Path) {
-    if let Ok(mut map) = cache().lock() {
-        map.remove(path);
+    let removed = if let Ok(mut map) = cache().lock() {
+        map.remove(path).flatten()
+    } else {
+        None
+    };
+    if let Some(m) = removed {
+        m.cancel_and_join();
     }
 }
 
@@ -155,17 +230,35 @@ pub fn get_or_load(path: &Path) -> Option<Arc<DecodedMedia>> {
             return hit.clone();
         }
     }
-    let decoded = decode_file(path).map(Arc::new);
-    if let Ok(mut map) = cache().lock() {
-        if map.len() > 8 {
-            map.clear();
+    let decoded = decode_file(path);
+    let evicted: Vec<Arc<DecodedMedia>> = if let Ok(mut map) = cache().lock() {
+        let mut old = Vec::new();
+        if map.len() >= 4 {
+            for (_, v) in map.drain() {
+                if let Some(m) = v {
+                    old.push(m);
+                }
+            }
         }
         map.insert(path.to_path_buf(), decoded.clone());
+        old
+    } else {
+        Vec::new()
+    };
+    for m in evicted {
+        m.cancel_and_join();
     }
     decoded
 }
 
-fn decode_file(path: &Path) -> Option<DecodedMedia> {
+fn decode_file(path: &Path) -> Option<Arc<DecodedMedia>> {
+    if is_video_file(path) {
+        return decode_video(path);
+    }
+    decode_image(path).map(Arc::new)
+}
+
+fn decode_image(path: &Path) -> Option<DecodedMedia> {
     let g = api()?;
     let wide: Vec<u16> = path
         .as_os_str()
@@ -293,12 +386,332 @@ fn decode_file(path: &Path) -> Option<DecodedMedia> {
         if frames.is_empty() {
             return None;
         }
-        Some(DecodedMedia {
+        Some(DecodedMedia::from_static(dst_w, dst_h, frames, total_ms))
+    }
+}
+
+static MF_STARTED: OnceLock<bool> = OnceLock::new();
+
+fn ensure_mf_started() -> bool {
+    *MF_STARTED.get_or_init(|| unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_ok() })
+}
+
+fn open_video_reader(path: &Path) -> Option<(IMFSourceReader, usize, usize, i32, u64)> {
+    if !ensure_mf_started() {
+        return None;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let mut attrs = None;
+        MFCreateAttributes(&mut attrs, 1).ok()?;
+        if let Some(ref a) = attrs {
+            let _ = a.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+        }
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), attrs.as_ref()).ok()?;
+        let out_type: IMFMediaType = MFCreateMediaType().ok()?;
+        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
+        out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32).ok()?;
+        let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        reader.SetCurrentMediaType(stream_idx, None, &out_type).ok()?;
+
+        let (src_w, src_h, stride) = query_video_format(&reader, stream_idx)?;
+        let duration_ms = reader
+            .GetPresentationAttribute(MF_SOURCE_READER_MEDIASOURCE.0 as u32, &MF_PD_DURATION)
+            .ok()
+            .and_then(|pv| u64::try_from(&pv).ok())
+            .map(|hns| hns / 10_000)
+            .unwrap_or(0);
+        Some((reader, src_w, src_h, stride, duration_ms))
+    }
+}
+
+unsafe fn query_video_format(reader: &IMFSourceReader, stream_idx: u32) -> Option<(usize, usize, i32)> {
+    let cur = reader.GetCurrentMediaType(stream_idx).ok()?;
+    let packed = cur.GetUINT64(&MF_MT_FRAME_SIZE).ok()?;
+    let w = (packed >> 32) as usize;
+    let h = (packed & 0xffff_ffff) as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let stride = cur
+        .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+        .map(|v| v as i32)
+        .unwrap_or((w * 4) as i32);
+    Some((w, h, stride))
+}
+
+fn downsample_rgb32_to_rgb(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    raw_stride: i32,
+    dst_w: usize,
+    dst_h: usize,
+) -> Option<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let top_down = raw_stride >= 0;
+    let abs_stride = (raw_stride.unsigned_abs() as usize).max(src_w * 4);
+    let needed = abs_stride * (src_h - 1) + src_w * 4;
+    if src.len() < needed {
+        return None;
+    }
+
+    let mut out = vec![0u8; dst_w * dst_h * 3];
+    for dy in 0..dst_h {
+        let sy_a = ((dy * 4 + 1) * src_h / (dst_h * 4)).min(src_h - 1);
+        let sy_b = ((dy * 4 + 3) * src_h / (dst_h * 4)).min(src_h - 1);
+        let row_a = if top_down { sy_a } else { src_h - 1 - sy_a } * abs_stride;
+        let row_b = if top_down { sy_b } else { src_h - 1 - sy_b } * abs_stride;
+
+        for dx in 0..dst_w {
+            let sx_a = ((dx * 4 + 1) * src_w / (dst_w * 4)).min(src_w - 1) * 4;
+            let sx_b = ((dx * 4 + 3) * src_w / (dst_w * 4)).min(src_w - 1) * 4;
+
+            let p0 = row_a + sx_a;
+            let p1 = row_a + sx_b;
+            let p2 = row_b + sx_a;
+            let p3 = row_b + sx_b;
+
+            let b = (src[p0] as u16 + src[p1] as u16 + src[p2] as u16 + src[p3] as u16 + 2) >> 2;
+            let g = (src[p0 + 1] as u16 + src[p1 + 1] as u16 + src[p2 + 1] as u16 + src[p3 + 1] as u16 + 2) >> 2;
+            let r = (src[p0 + 2] as u16 + src[p1 + 2] as u16 + src[p2 + 2] as u16 + src[p3 + 2] as u16 + 2) >> 2;
+
+            let o = (dy * dst_w + dx) * 3;
+            out[o] = r as u8;
+            out[o + 1] = g as u8;
+            out[o + 2] = b as u8;
+        }
+    }
+    Some(out)
+}
+
+unsafe fn sample_to_rgb(
+    sample: &IMFSample,
+    src_w: usize,
+    src_h: usize,
+    stride: i32,
+    dst_w: usize,
+    dst_h: usize,
+) -> Option<Vec<u8>> {
+    let buf = sample.ConvertToContiguousBuffer().ok()?;
+    let mut ptr: *mut u8 = null_mut();
+    let mut cur_len: u32 = 0;
+    buf.Lock(&mut ptr, None, Some(&mut cur_len)).ok()?;
+    let res = if !ptr.is_null() && cur_len > 0 {
+        let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
+        downsample_rgb32_to_rgb(slice, src_w, src_h, stride, dst_w, dst_h)
+    } else {
+        None
+    };
+    let _ = buf.Unlock();
+    res
+}
+
+fn read_first_video_sample(
+    reader: &IMFSourceReader,
+    src_w: &mut usize,
+    src_h: &mut usize,
+    stride: &mut i32,
+    dst_w: usize,
+    dst_h: usize,
+) -> Option<(Vec<u8>, u64)> {
+    let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    unsafe {
+        for _ in 0..24 {
+            let mut flags: u32 = 0;
+            let mut ts_hns: i64 = 0;
+            let mut sample: Option<IMFSample> = None;
+            if reader
+                .ReadSample(stream_idx, 0, None, Some(&mut flags), Some(&mut ts_hns), Some(&mut sample))
+                .is_err()
+            {
+                return None;
+            }
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                if let Some((w, h, s)) = query_video_format(reader, stream_idx) {
+                    *src_w = w;
+                    *src_h = h;
+                    *stride = s;
+                }
+            }
+            if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 | MF_SOURCE_READERF_ERROR.0 as u32)) != 0 {
+                return None;
+            }
+            if let Some(smp) = sample {
+                if let Some(rgb_buf) = sample_to_rgb(&smp, *src_w, *src_h, *stride, dst_w, dst_h) {
+                    return Some((rgb_buf, (ts_hns.max(0) as u64) / 10_000));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn decode_video(path: &Path) -> Option<Arc<DecodedMedia>> {
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        let need_uninit = com_hr.is_ok();
+        let opened = open_video_reader(path);
+        let (reader, mut src_w, mut src_h, mut stride, duration_ms) = match opened {
+            Some(v) => v,
+            None => {
+                if need_uninit {
+                    CoUninitialize();
+                }
+                return None;
+            }
+        };
+
+        let scale = (320.0f32 / src_w as f32).min(200.0f32 / src_h as f32).min(1.0);
+        let dst_w = ((src_w as f32 * scale).round() as usize).clamp(1, 320);
+        let dst_h = ((src_h as f32 * scale).round() as usize).clamp(1, 200);
+
+        let first = read_first_video_sample(&reader, &mut src_w, &mut src_h, &mut stride, dst_w, dst_h);
+        drop(reader);
+        if need_uninit {
+            CoUninitialize();
+        }
+        let (first_rgb, first_ts_ms) = first?;
+
+        // Keep per-video RAM under ~96 MB while keeping smooth motion.
+        let bytes_per_frame = (dst_w * dst_h * 3).max(1);
+        let max_frames = ((96 * 1024 * 1024) / bytes_per_frame).clamp(120, 600);
+        let step_ms: u64 = if duration_ms == 0 || duration_ms <= 18_000 {
+            33
+        } else if duration_ms <= 36_000 {
+            (duration_ms / max_frames as u64).max(33)
+        } else {
+            50
+        };
+
+        let media = Arc::new(DecodedMedia {
             width: dst_w,
             height: dst_h,
-            frames,
-            total_ms,
-        })
+            state: RwLock::new(MediaFrames {
+                frames: vec![MediaFrame {
+                    rgb: first_rgb,
+                    delay_ms: step_ms as u32,
+                }],
+                total_ms: step_ms as u32,
+                complete: false,
+            }),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
+        });
+
+        let bg_media = Arc::clone(&media);
+        let bg_path = path.to_path_buf();
+        let bg_cancel = Arc::clone(&media.cancelled);
+        let handle = std::thread::spawn(move || {
+            decode_video_worker(
+                &bg_path,
+                &bg_media,
+                &bg_cancel,
+                dst_w,
+                dst_h,
+                max_frames,
+                step_ms,
+                first_ts_ms,
+            );
+        });
+        if let Ok(mut w) = media.worker.lock() {
+            *w = Some(handle);
+        }
+        Some(media)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_video_worker(
+    path: &Path,
+    media: &DecodedMedia,
+    cancelled: &AtomicBool,
+    dst_w: usize,
+    dst_h: usize,
+    max_frames: usize,
+    step_ms: u64,
+    first_ts_ms: u64,
+) {
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let need_uninit = com_hr.is_ok();
+        let stream_idx = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+
+        if let Some((reader, mut src_w, mut src_h, mut stride, _)) = open_video_reader(path) {
+            let mut next_target_ms = first_ts_ms.saturating_add(step_ms);
+            let mut prev_ts_ms = first_ts_ms;
+            let mut count = 1usize;
+            let mut batch: Vec<MediaFrame> = Vec::with_capacity(8);
+
+            while count + batch.len() < max_frames && !cancelled.load(Ordering::Relaxed) {
+                let mut flags: u32 = 0;
+                let mut ts_hns: i64 = 0;
+                let mut sample: Option<IMFSample> = None;
+                if reader
+                    .ReadSample(stream_idx, 0, None, Some(&mut flags), Some(&mut ts_hns), Some(&mut sample))
+                    .is_err()
+                {
+                    break;
+                }
+                if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                    if let Some((w, h, s)) = query_video_format(&reader, stream_idx) {
+                        src_w = w;
+                        src_h = h;
+                        stride = s;
+                    }
+                }
+                if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 | MF_SOURCE_READERF_ERROR.0 as u32)) != 0 {
+                    break;
+                }
+                let Some(smp) = sample else {
+                    continue;
+                };
+                let ts_ms = (ts_hns.max(0) as u64) / 10_000;
+                if ts_ms < next_target_ms {
+                    continue;
+                }
+                if let Some(rgb_buf) = sample_to_rgb(&smp, src_w, src_h, stride, dst_w, dst_h) {
+                    let delay = ts_ms.saturating_sub(prev_ts_ms).clamp(20, 500) as u32;
+                    prev_ts_ms = ts_ms;
+                    next_target_ms = ts_ms.saturating_add(step_ms);
+                    batch.push(MediaFrame {
+                        rgb: rgb_buf,
+                        delay_ms: delay,
+                    });
+                    if batch.len() >= 8 {
+                        if let Ok(mut st) = media.state.write() {
+                            for f in batch.drain(..) {
+                                st.total_ms = st.total_ms.saturating_add(f.delay_ms);
+                                st.frames.push(f);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Ok(mut st) = media.state.write() {
+                for f in batch.drain(..) {
+                    st.total_ms = st.total_ms.saturating_add(f.delay_ms);
+                    st.frames.push(f);
+                }
+                st.complete = true;
+            }
+            drop(reader);
+        } else if let Ok(mut st) = media.state.write() {
+            st.complete = true;
+        }
+
+        if need_uninit {
+            CoUninitialize();
+        }
     }
 }
 
@@ -326,7 +739,7 @@ fn sample_bilinear(frame: &MediaFrame, w: usize, h: usize, u: f32, v: f32) -> (u
     (mix4(0), mix4(1), mix4(2))
 }
 
-/// Renders an aspect-preserved Pixel-Art ('▀') or ASCII representation of a loaded image / GIF.
+/// Renders an aspect-preserved Pixel-Art ('▀') or ASCII representation of a loaded image / GIF / video.
 pub fn render_media(
     media: &DecodedMedia,
     cols: usize,
@@ -342,7 +755,13 @@ pub fn render_media(
     ];
     out.clear();
     out.reserve(cols * rows);
-    let frame = media.frame_at(t);
+    let Ok(guard) = media.state.read() else {
+        return;
+    };
+    if guard.frames.is_empty() {
+        return;
+    }
+    let frame = pick_frame(&guard, t);
     let iw = media.width as f32;
     let ih = media.height as f32;
     let cw = cols.max(1) as f32;
@@ -459,4 +878,63 @@ pub fn render_to_buffer(
         }
     });
     buf.finish_external_mutation();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_video_and_image_extensions() {
+        assert!(is_video_file(Path::new("clip.mp4")));
+        assert!(is_video_file(Path::new("MOVIE.MOV")));
+        assert!(is_media_file(Path::new("loop.MP4")));
+        assert!(is_media_file(Path::new("art.png")));
+        assert!(is_media_file(Path::new("anim.gif")));
+        assert!(!is_video_file(Path::new("anim.gif")));
+        assert!(!is_media_file(Path::new("matrix.bat")));
+    }
+
+    #[test]
+    fn downsample_converts_bgra_top_down_and_bottom_up() {
+        // 2x2 BGRA pixels: top-left red (B=10,G=20,R=200), bottom-left blue (B=210,G=30,R=40)
+        let src = vec![
+            10, 20, 200, 255, 10, 20, 200, 255, // row 0
+            210, 30, 40, 255, 210, 30, 40, 255, // row 1
+        ];
+        let top = downsample_rgb32_to_rgb(&src, 2, 2, 8, 1, 2).expect("top-down");
+        assert_eq!(top, vec![200, 20, 10, 40, 30, 210]);
+
+        let bot = downsample_rgb32_to_rgb(&src, 2, 2, -8, 1, 2).expect("bottom-up");
+        assert_eq!(bot, vec![40, 30, 210, 200, 20, 10]);
+    }
+
+    #[test]
+    fn decodes_real_mp4_when_env_provided() {
+        let Some(p) = std::env::var_os("TTYWALL_TEST_MP4") else {
+            return;
+        };
+        let path = PathBuf::from(p);
+        let media = get_or_load(&path).expect("failed to open MP4 via Media Foundation");
+        assert!(media.width > 0 && media.height > 0);
+        let mut completed = false;
+        for _ in 0..100 {
+            if let Ok(st) = media.state.read() {
+                if st.complete {
+                    assert!(st.frames.len() > 1, "expected multiple MP4 frames, got {}", st.frames.len());
+                    assert!(st.total_ms > 0);
+                    let non_black = st.frames[0].rgb.iter().any(|&v| v > 0);
+                    assert!(non_black, "first frame is all black");
+                    completed = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(completed, "MP4 background worker did not complete in time");
+        let mut buf = TerminalBuffer::new(80, 25);
+        render_to_buffer(&media, &mut buf, 0.25, false, 0x050506, None);
+        assert!(buf.cells.iter().any(|c| c.ch == '▀'));
+        invalidate(&path);
+    }
 }

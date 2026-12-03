@@ -1407,9 +1407,9 @@ impl ControlPanel {
         self.round(imp_rc, self.pxf(9.0), lerp_rgb(SURFACE, HOVER_BG, imp_a));
         self.round_stroke(imp_rc, self.pxf(9.0), 1.0, lerp_rgb(HAIR, MUTED, imp_a * 0.65));
         let imp_lbl = if en {
-            "+ import image / gif / .bat"
+            "+ import image / gif / mp4 / .bat"
         } else {
-            "+ загрузить картинку / gif / .bat"
+            "+ загрузить фото / gif / mp4 / .bat"
         };
         let drop_hint = if en { "or drop file here" } else { "или перетащи файл сюда" };
         text(dc, RECT { left: x0 + self.px(10), right: x0 + cw - self.px(160), ..imp_rc }, imp_lbl, TEXT, f_small, DT_LEFT | DT_END_ELLIPSIS);
@@ -1516,8 +1516,8 @@ impl ControlPanel {
             sec_wall.push(("globe_city", t("город на глобусе", "globe city").into()));
         }
         if active_media {
-            sec_wall.push(("media_style", t("стиль картинки / gif", "image / gif style").into()));
-            sec_wall.push(("media_tint", t("оттенок картинки", "image tint").into()));
+            sec_wall.push(("media_style", t("стиль медиа", "media style").into()));
+            sec_wall.push(("media_tint", t("оттенок медиа", "media tint").into()));
         }
         if let Some(i) = active_preset {
             sec_wall.push(("ink", presets::color_label(i, v.lang)));
