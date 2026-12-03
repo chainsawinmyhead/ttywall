@@ -905,11 +905,13 @@ impl AppState {
                     NativeSource::Media(ref path) => {
                         if let Some(m) = media::get_or_load(path) {
                             if let Ok(mut b0) = self.buf0.lock() {
+                                let aspect = Some(self.renderer.slot_aspect(0, b0.cols, b0.rows));
                                 media::render_to_buffer(
                                     &m,
                                     &mut b0,
                                     ph,
                                     self.media_ascii,
+                                    aspect,
                                     presets::bg_color_pack(),
                                     self.media_tint,
                                 );
@@ -941,11 +943,13 @@ impl AppState {
                     NativeSource::Media(ref path) => {
                         if let Some(m) = media::get_or_load(path) {
                             if let Ok(mut b1) = self.buf1.lock() {
+                                let aspect = Some(self.renderer.slot_aspect(1, b1.cols, b1.rows));
                                 media::render_to_buffer(
                                     &m,
                                     &mut b1,
                                     ph,
                                     self.media_ascii,
+                                    aspect,
                                     presets::bg_color_pack(),
                                     self.media_tint,
                                 );
@@ -1444,7 +1448,7 @@ impl AppState {
                     self.invalidate_panel();
                 }
             }
-            PanelCommand::ImportBat | PanelCommand::ImportMedia => {
+            PanelCommand::ImportMedia => {
                 if let Some(path) =
                     tray::pick_and_import_wallpaper(self.controller_hwnd, &self.wallpapers_dir, self.lang)
                 {
@@ -2251,7 +2255,7 @@ unsafe extern "system" fn controller_wnd_proc(
             });
             if let Some(c) = cmd {
                 match c {
-                    PanelCommand::ImportBat | PanelCommand::ImportMedia => {
+                    PanelCommand::ImportMedia => {
                         let dir_lang = APP.with(|cell| {
                             cell.try_borrow()
                                 .ok()

@@ -739,14 +739,16 @@ fn sample_bilinear(frame: &MediaFrame, w: usize, h: usize, u: f32, v: f32) -> (u
     (mix4(0), mix4(1), mix4(2))
 }
 
-/// Renders an aspect-preserved Pixel-Art ('▀') or ASCII representation of a loaded image / GIF / video.
+/// Renders an edge-to-edge cover-filled Pixel-Art ('▀') or ASCII representation of a loaded image / GIF / video.
+#[allow(clippy::too_many_arguments)]
 pub fn render_media(
     media: &DecodedMedia,
     cols: usize,
     rows: usize,
     t: f32,
     ascii: bool,
-    bg_color: u32,
+    screen_aspect: Option<f32>,
+    _bg_color: u32,
     tint_color: Option<u32>,
     out: &mut Vec<Cell>,
 ) {
@@ -767,14 +769,14 @@ pub fn render_media(
     let cw = cols.max(1) as f32;
     let ch_half = (rows * 2).max(2) as f32;
 
-    // Aspect-preserving contain rect in normalized [0..1] screen coordinates
-    // (1 col ~ 1 half-block vertically because terminal cells are ~1:2 w:h).
-    let screen_aspect = cw / ch_half;
+    // Aspect-preserving cover rect in normalized [0..1] screen coordinates
+    // so media fills every monitor edge-to-edge with no black bars.
+    let screen_aspect = screen_aspect.unwrap_or_else(|| (cw / ch_half).max(0.1));
     let img_aspect = (iw / ih.max(1.0)).max(0.1);
     let (draw_w, draw_h) = if img_aspect > screen_aspect {
-        (1.0f32, screen_aspect / img_aspect)
-    } else {
         (img_aspect / screen_aspect, 1.0f32)
+    } else {
+        (1.0f32, screen_aspect / img_aspect)
     };
     let x0 = (1.0 - draw_w) * 0.5;
     let y0 = (1.0 - draw_h) * 0.5;
@@ -786,18 +788,10 @@ pub fn render_media(
             (c & 0xff) as f32 / 255.0,
         )
     });
-    let bg_bgr = rgb(
-        ((bg_color >> 16) & 0xff) as u8,
-        ((bg_color >> 8) & 0xff) as u8,
-        (bg_color & 0xff) as u8,
-    );
 
     let sample_screen = |sx: f32, sy: f32| -> u32 {
-        let u = (sx - x0) / draw_w;
-        let v = (sy - y0) / draw_h;
-        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-            return bg_bgr;
-        }
+        let u = ((sx - x0) / draw_w).clamp(0.0, 1.0);
+        let v = ((sy - y0) / draw_h).clamp(0.0, 1.0);
         let (mut r, mut g, mut b) = sample_bilinear(frame, media.width, media.height, u, v);
         if let Some(tr) = tint_rgb {
             let lum = r as f32 * 0.299 + g as f32 * 0.587 + b as f32 * 0.114;
@@ -815,10 +809,6 @@ pub fn render_media(
             for rx in 0..cols {
                 let sx = (rx as f32 + 0.5) / cw;
                 let c = sample_screen(sx, sy);
-                if c == bg_bgr && ((sx - x0) / draw_w < 0.0 || (sx - x0) / draw_w > 1.0 || (sy - y0) / draw_h < 0.0 || (sy - y0) / draw_h > 1.0) {
-                    out.push(Cell { ch: ' ', fg: bg_bgr, bg: bg_bgr });
-                    continue;
-                }
                 let r = (c & 0xff) as f32 / 255.0;
                 let g = ((c >> 8) & 0xff) as f32 / 255.0;
                 let b = ((c >> 16) & 0xff) as f32 / 255.0;
@@ -847,11 +837,13 @@ pub fn render_media(
 }
 
 /// Renders media into `buf`, marking only rows that actually changed dirty!
+#[allow(clippy::too_many_arguments)]
 pub fn render_to_buffer(
     media: &DecodedMedia,
     buf: &mut TerminalBuffer,
     t: f32,
     ascii: bool,
+    screen_aspect: Option<f32>,
     bg_color: u32,
     tint_color: Option<u32>,
 ) {
@@ -861,7 +853,7 @@ pub fn render_to_buffer(
     let cols = buf.cols;
     let rows = buf.rows;
     SCRATCH.with_borrow_mut(|next| {
-        render_media(media, cols, rows, t, ascii, bg_color, tint_color, next);
+        render_media(media, cols, rows, t, ascii, screen_aspect, bg_color, tint_color, next);
         for y in 0..rows {
             let mut dirty = false;
             for x in 0..cols {
@@ -933,8 +925,24 @@ mod tests {
         }
         assert!(completed, "MP4 background worker did not complete in time");
         let mut buf = TerminalBuffer::new(80, 25);
-        render_to_buffer(&media, &mut buf, 0.25, false, 0x050506, None);
+        render_to_buffer(&media, &mut buf, 0.25, false, Some(16.0 / 9.0), 0x050506, None);
         assert!(buf.cells.iter().any(|c| c.ch == '▀'));
         invalidate(&path);
+    }
+
+    #[test]
+    fn cover_fill_leaves_no_black_bars_across_aspects() {
+        let media = DecodedMedia::from_static(
+            4,
+            4,
+            vec![MediaFrame {
+                rgb: vec![220u8; 4 * 4 * 3],
+                delay_ms: 100,
+            }],
+            100,
+        );
+        let mut buf = TerminalBuffer::new(40, 12);
+        render_to_buffer(&media, &mut buf, 0.0, false, Some(21.0 / 9.0), 0x000000, None);
+        assert!(buf.cells.iter().all(|c| c.fg != 0 && c.bg != 0));
     }
 }

@@ -32,7 +32,6 @@ pub enum PanelCommand {
     SelectMonitorTab(usize),
     SelectScript(PathBuf),
     DeleteScript(PathBuf),
-    ImportBat,
     ToggleLang,
     SetSecondMonitor(SecondMonitorMode),
     SetDisplayMode(DisplayMode),
@@ -1305,20 +1304,8 @@ impl ControlPanel {
                 [("монитор 1", 0usize), ("монитор 2", 1usize)]
             };
             self.segmented(dc, rc, "montab", &mon_items, cur, f_small, PanelCommand::SelectMonitorTab);
+            y += bar_h + self.px(14);
         }
-        let (btn_add, btn_folder) = if en {
-            ("+ add (bat)", "folder")
-        } else {
-            ("+ добавить (bat)", "папка")
-        };
-        let head = RECT { left: x0, top: y, right: x0 + cw, bottom: y + bar_h };
-        let add_w = text_width(dc, btn_add, f_small);
-        let fold_w = text_width(dc, btn_folder, f_small);
-        let add = RECT { left: head.right - add_w, ..head };
-        let fold = RECT { left: add.left - self.px(20) - fold_w, right: add.left - self.px(20), ..head };
-        self.text_button(dc, add, btn_add, f_small, TEXT, PanelCommand::ImportBat, DT_RIGHT);
-        self.text_button(dc, fold, btn_folder, f_small, TEXT, PanelCommand::OpenFolder, DT_RIGHT);
-        y += bar_h + self.px(14);
         let edit_m1 = dual && self.selected_monitor_tab == 1;
         let active = if edit_m1 { v.active1 } else { v.active0 };
         let is_active = |p: &Path| {
@@ -1401,7 +1388,22 @@ impl ControlPanel {
         y += rows * (th + lbl_h + gy) + self.px(4);
 
         let imp_h = self.px(36);
-        let imp_rc = RECT { left: x0 - self.px(6), top: y, right: x0 + cw + self.px(6), bottom: y + imp_h };
+        let gap = self.px(8);
+        let fold_lbl = if en { "folder" } else { "папка" };
+        let fold_w = (text_width(dc, fold_lbl, f_small) + self.px(32)).max(self.px(88));
+        let imp_rc = RECT {
+            left: x0 - self.px(6),
+            top: y,
+            right: x0 + cw + self.px(6) - fold_w - gap,
+            bottom: y + imp_h,
+        };
+        let fold_rc = RECT {
+            left: imp_rc.right + gap,
+            top: y,
+            right: x0 + cw + self.px(6),
+            bottom: y + imp_h,
+        };
+
         let imp_key = key_of("lib", "import_media");
         let imp_a = self.hover_amount(imp_key);
         self.round(imp_rc, self.pxf(9.0), lerp_rgb(SURFACE, HOVER_BG, imp_a));
@@ -1412,9 +1414,17 @@ impl ControlPanel {
             "+ загрузить фото / gif / mp4 / .bat"
         };
         let drop_hint = if en { "or drop file here" } else { "или перетащи файл сюда" };
-        text(dc, RECT { left: x0 + self.px(10), right: x0 + cw - self.px(160), ..imp_rc }, imp_lbl, TEXT, f_small, DT_LEFT | DT_END_ELLIPSIS);
-        text(dc, RECT { left: x0 + cw - self.px(170), right: x0 + cw - self.px(10), ..imp_rc }, drop_hint, MUTED, f_small, DT_RIGHT | DT_END_ELLIPSIS);
+        text(dc, RECT { left: imp_rc.left + self.px(14), right: imp_rc.right - self.px(155), ..imp_rc }, imp_lbl, TEXT, f_small, DT_LEFT | DT_END_ELLIPSIS);
+        text(dc, RECT { left: imp_rc.right - self.px(165), right: imp_rc.right - self.px(12), ..imp_rc }, drop_hint, MUTED, f_small, DT_RIGHT | DT_END_ELLIPSIS);
         self.hit(imp_rc, imp_key, PanelCommand::ImportMedia);
+
+        let fold_key = key_of("lib", "open_folder");
+        let fold_a = self.hover_amount(fold_key);
+        self.round(fold_rc, self.pxf(9.0), lerp_rgb(SURFACE, HOVER_BG, fold_a));
+        self.round_stroke(fold_rc, self.pxf(9.0), 1.0, lerp_rgb(HAIR, MUTED, fold_a * 0.65));
+        text(dc, fold_rc, fold_lbl, TEXT, f_small, DT_CENTER);
+        self.hit(fold_rc, fold_key, PanelCommand::OpenFolder);
+
         y += imp_h + self.px(8);
 
         let row_h = self.px(40);

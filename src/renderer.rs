@@ -852,6 +852,13 @@ impl GdiRenderer {
         true
     }
 
+    pub fn slot_aspect(&self, slot_idx: usize, cols: usize, rows: usize) -> f32 {
+        let slot = &self.slots[slot_idx.min(1)];
+        let w = (cols.max(1) as f32) * (slot.cell_w.max(1) as f32);
+        let h = (rows.max(1) as f32) * (slot.cell_h.max(1) as f32);
+        (w / h.max(1.0)).max(0.1)
+    }
+
     pub fn compute_grid_for_monitor(
         &self,
         slot_idx: usize,
