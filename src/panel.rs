@@ -378,33 +378,335 @@ fn featured_thumb_source(fi: usize, t: f32, animated: bool) -> Vec<[f32; 3]> {
             }
             px
         }
-        _ => {
-            let mut px = vec![[12.0, 12.0, 15.0]; TW * TH];
-            let rot = t * 0.55;
-            for y in 0..TH {
-                for x in 0..TW {
-                    let ux = (x as f32 - TW as f32 * 0.5) / (TH as f32 * 0.44);
-                    let uy = (y as f32 - TH as f32 * 0.52) / (TH as f32 * 0.44);
-                    let r = ux.hypot(uy);
-                    if r > 0.98 {
-                        continue;
-                    }
-                    let ang = uy.atan2(ux) + rot;
-                    let swirl = (r * 7.5 - ang * 2.0).sin() * 0.5 + 0.5;
-                    let cup = ((1.0 - r).max(0.0)).powf(0.55);
-                    let petal = (0.35 + 0.65 * swirl) * cup * (0.7 + 0.3 * (ang * 5.0 + r * 4.0).cos());
-                    if petal > 0.14 {
-                        let lum = ((petal - 0.14) / 0.86).clamp(0.0, 1.0);
-                        let p = &mut px[y * TW + x];
-                        p[0] = 48.0 + 207.0 * lum;
-                        p[1] = 10.0 + 135.0 * lum * lum;
-                        p[2] = 28.0 + 165.0 * lum.powf(1.3);
+        _ => rose_thumb_source(t, animated),
+    }
+}
+
+fn eval_rose_color(lum: f32) -> [f32; 3] {
+    let lum = lum.clamp(0.02, 1.18);
+    if lum < 0.30 {
+        let u = lum / 0.30;
+        [30.0 + 88.0 * u, 8.0 + 26.0 * u, 20.0 + 46.0 * u]
+    } else if lum < 0.72 {
+        let u = (lum - 0.30) / 0.42;
+        [118.0 + 102.0 * u, 34.0 + 94.0 * u, 66.0 + 92.0 * u]
+    } else {
+        let u = (lum - 0.72) / 0.46;
+        [220.0 + 35.0 * u, 128.0 + 120.0 * u, 158.0 + 94.0 * u]
+    }
+}
+
+fn rose_hash3(a: i32, b: i32, c: i32) -> f32 {
+    let v = (a as f32 * 12.9898 + b as f32 * 78.233 + c as f32 * 37.719).sin() * 43_758.545;
+    v - v.floor()
+}
+
+fn rose_smooth(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn rose_thumb_source(t: f32, animated: bool) -> Vec<[f32; 3]> {
+    const SW: usize = TW * 2;
+    const SH: usize = TH * 2;
+    const SN: usize = 9;
+    const WN: usize = 8;
+
+    let mut sb = vec![[0.0f32; 3]; SW * SH];
+    let mut zb = vec![-1e9f32; SW * SH];
+
+    // Moody studio radial glow behind the bloom.
+    for y in 0..SH {
+        let dy = (y as f32 - SH as f32 * 0.52) / (SH as f32 * 0.6);
+        for x in 0..SW {
+            let dx = (x as f32 - SW as f32 * 0.50) / (SW as f32 * 0.48);
+            let glow = (1.0 - (dx * dx + dy * dy)).clamp(0.0, 1.0).powf(2.0);
+            sb[y * SW + x] = [9.0 + 18.0 * glow, 9.0 + 5.0 * glow, 13.0 + 12.0 * glow];
+        }
+    }
+
+    let bloom = if animated {
+        0.64 + 0.10 * (t * 1.1).sin()
+    } else {
+        0.66
+    };
+    let yaw = if animated { 2.68 + t * 0.65 } else { 2.68 };
+    let cam_tilt = if animated { 0.88 + 0.06 * (t * 0.8).sin() } else { 0.89 };
+    let roll = if animated { 0.05 * (t * 0.6).sin() } else { 0.02 };
+
+    let (s_y, c_y) = yaw.sin_cos();
+    let (s_t, c_t) = cam_tilt.sin_cos();
+    let (s_r, c_r) = roll.sin_cos();
+
+    let cx = SW as f32 * 0.50;
+    let cy = SH as f32 * 0.46;
+    let scale = SH as f32 * 0.35;
+    let cam_dist = 4.4f32;
+
+    let l_len = (0.32f32 * 0.32 + 0.54 * 0.54 + 0.78 * 0.78).sqrt();
+    let (lx, ly, lz) = (-0.32 / l_len, 0.54 / l_len, 0.78 / l_len);
+
+    // Subtle stem & calyx leaves below/behind the bloom for silhouette clarity.
+    for sy_step in 0..24 {
+        let f = sy_step as f32 / 23.0;
+        let x0 = 0.03 * (f * 2.2).sin();
+        let y0 = -0.22 - f * 0.58;
+        let z0 = -0.02 * f;
+        let x1 = x0 * c_y + z0 * s_y;
+        let z1 = -x0 * s_y + z0 * c_y;
+        let xr = x1 * c_r - y0 * s_r;
+        let yr = x1 * s_r + y0 * c_r;
+        let y2 = yr * c_t - z1 * s_t;
+        let z2 = yr * s_t + z1 * c_t - 0.12;
+        let persp = cam_dist / (cam_dist - z2);
+        let px_c = cx + xr * persp * scale;
+        let py_c = cy - y2 * persp * scale;
+        let r_pix = (2.1 - f * 0.6).max(1.2);
+        let rad = r_pix.ceil() as i32;
+        for dy in -rad..=rad {
+            for dx in -rad..=rad {
+                let ix = px_c.round() as i32 + dx;
+                let iy = py_c.round() as i32 + dy;
+                if (0..SW as i32).contains(&ix) && (0..SH as i32).contains(&iy) && (dx * dx + dy * dy) as f32 <= r_pix * r_pix {
+                    let idx = iy as usize * SW + ix as usize;
+                    if z2 > zb[idx] {
+                        zb[idx] = z2;
+                        let shade = (1.0 - f * 0.35) * (0.75 - 0.25 * dx as f32 / r_pix);
+                        sb[idx] = [26.0 * shade, 72.0 * shade, 40.0 * shade];
                     }
                 }
             }
-            px
         }
     }
+
+    const RING_CNT: [usize; 5] = [5, 6, 7, 6, 5];
+    const RING_OFF: [f32; 5] = [0.20, 0.72, 0.15, 0.58, 0.05];
+    const RING_LEN: [f32; 5] = [0.40, 0.56, 0.74, 0.92, 1.12];
+    const RING_WID: [f32; 5] = [0.34, 0.48, 0.62, 0.78, 0.98];
+    const RING_BASE_R: [f32; 5] = [0.02, 0.05, 0.09, 0.14, 0.18];
+    const RING_BASE_Y: [f32; 5] = [-0.10, -0.14, -0.18, -0.22, -0.26];
+    const RING_OPEN_A: [f32; 5] = [0.22, 0.50, 0.82, 1.14, 1.42];
+    const RING_DELAY: [f32; 5] = [0.48, 0.36, 0.24, 0.12, 0.00];
+
+    let mut vx = [0.0f32; SN * WN];
+    let mut vy = [0.0f32; SN * WN];
+    let mut vz = [0.0f32; SN * WN];
+    let mut sx_arr = [0.0f32; SN * WN];
+    let mut sy_arr = [0.0f32; SN * WN];
+    let mut v_lum = [0.0f32; SN * WN];
+
+    let mut s_vals = [0.0f32; SN];
+    let mut s_prof = [0.0f32; SN];
+    for i in 0..SN {
+        let s = i as f32 / (SN - 1) as f32;
+        s_vals[i] = s;
+        let sp = (std::f32::consts::PI * s.powf(0.56)).sin();
+        s_prof[i] = if sp > 0.0 { sp.powf(0.42) } else { 0.0 };
+    }
+    let mut w_vals = [0.0f32; WN];
+    for i in 0..WN {
+        w_vals[i] = -1.0 + 2.0 * i as f32 / (WN - 1) as f32;
+    }
+
+    let mut p_idx = 0i32;
+    for rg in 0..5 {
+        let cnt = RING_CNT[rg];
+        let rf = rg as f32 / 4.0;
+        let dly = RING_DELAY[rg];
+        let pb = rose_smooth((bloom - dly) / (1.0 - dly));
+        let (sin_o, cos_o) = RING_OPEN_A[rg].sin_cos();
+        let curl_fac = 0.10 + 0.48 * pb * rf.powf(0.75);
+
+        for k in 0..cnt {
+            p_idx += 1;
+            let phi = RING_OFF[rg] + k as f32 * (std::f32::consts::TAU / cnt as f32) + (rose_hash3(rg as i32, k as i32, 1) - 0.5) * 0.10;
+            let jit = (rose_hash3(rg as i32, k as i32, 2) - 0.5) * 0.07;
+            let (s_phi, c_phi) = phi.sin_cos();
+
+            let p_len = RING_LEN[rg] * (1.0 + jit);
+            let p_wid = RING_WID[rg] * (1.0 + jit * 0.6);
+            let r_base = RING_BASE_R[rg] * (0.45 + 0.55 * pb);
+            let y_base = RING_BASE_Y[rg];
+            let p_tint = jit * 0.8;
+
+            for is_i in 0..SN {
+                let s = s_vals[is_i];
+                let s2 = s * s;
+                let s3 = s2 * s;
+                let bud_r = r_base + p_len * (0.42 * (s * 2.25).sin() * (0.50 + 0.50 * rf));
+                let bud_y = y_base + p_len * (0.86 * s.powf(0.84));
+                let curl = curl_fac * s3;
+                let open_r = r_base + p_len * (s * sin_o + curl * 0.52);
+                let open_y = y_base + p_len * (s * cos_o - curl * 0.44);
+                let sp_r = bud_r * (1.0 - pb) + open_r * pb;
+                let sp_y = bud_y * (1.0 - pb) + open_y * pb;
+                let half_w = p_wid * (0.52 + 0.48 * pb) * s_prof[is_i] * 0.55;
+                let cup_d = half_w * (0.42 * (1.0 - pb) + 0.26 * pb * (1.0 - 0.58 * s2));
+                let edge_l = half_w * 0.11 * (1.0 - 0.80 * s) * pb;
+
+                for iw_i in 0..WN {
+                    let w = w_vals[iw_i];
+                    let ww = w * w;
+                    let tan_c = w * half_w;
+                    let ruffle = 0.022 * (w * std::f32::consts::PI + p_idx as f32 * 1.4).sin() * s2 * pb;
+                    let rad_c = sp_r - cup_d * ww + ruffle;
+                    let up_c = sp_y + edge_l * ww - 0.045 * half_w * ww * s2 * pb * rf;
+
+                    let x0 = rad_c * c_phi - tan_c * s_phi;
+                    let z0 = rad_c * s_phi + tan_c * c_phi;
+                    let y0 = up_c;
+
+                    let x1 = x0 * c_y + z0 * s_y;
+                    let z1 = -x0 * s_y + z0 * c_y;
+                    let xr = x1 * c_r - y0 * s_r;
+                    let yr = x1 * s_r + y0 * c_r;
+                    let y2 = yr * c_t - z1 * s_t;
+                    let z2 = yr * s_t + z1 * c_t;
+
+                    let vi = is_i * WN + iw_i;
+                    vx[vi] = xr;
+                    vy[vi] = y2;
+                    vz[vi] = z2;
+                    let persp = cam_dist / (cam_dist - z2);
+                    sx_arr[vi] = cx + xr * persp * scale;
+                    sy_arr[vi] = cy - y2 * persp * scale;
+                }
+            }
+
+            for is_i in 0..SN {
+                let s = s_vals[is_i];
+                let base_ao = 0.10 + 0.78 * s.powf(0.85);
+                let layer_ao = 0.34 + 0.62 * rf.powf(0.55);
+                let tip_lip = s.powf(3.8) * 0.16;
+                let ip = is_i.saturating_sub(1);
+                let inxt = (is_i + 1).min(SN - 1);
+
+                for iw_i in 0..WN {
+                    let iwp = iw_i.saturating_sub(1);
+                    let iwn = (iw_i + 1).min(WN - 1);
+                    let vi = is_i * WN + iw_i;
+
+                    let (vs0, vs1) = (ip * WN + iw_i, inxt * WN + iw_i);
+                    let (vw0, vw1) = (is_i * WN + iwp, is_i * WN + iwn);
+
+                    let (ux, uy, uz) = (vx[vs1] - vx[vs0], vy[vs1] - vy[vs0], vz[vs1] - vz[vs0]);
+                    let (wx, wy, wz) = (vx[vw1] - vx[vw0], vy[vw1] - vy[vw0], vz[vw1] - vz[vw0]);
+                    let (mut nx, mut ny, mut nz) = (uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx);
+                    let n_len = (nx * nx + ny * ny + nz * nz).sqrt() + 1e-6;
+                    nx /= n_len;
+                    ny /= n_len;
+                    nz /= n_len;
+                    if nz < 0.0 {
+                        nx = -nx;
+                        ny = -ny;
+                        nz = -nz;
+                    }
+                    let diff = (nx * lx + ny * ly + nz * lz).max(0.0);
+                    let rim = (1.0 - nz).max(0.0).powf(2.1) * 0.28 * (0.28 + 0.72 * s);
+                    let w_cur = w_vals[iw_i];
+                    v_lum[vi] = base_ao * layer_ao * (0.16 + 0.70 * diff) + rim + tip_lip * (1.0 - 0.25 * w_cur * w_cur) + p_tint;
+                }
+            }
+
+            let mut raster_tri = |i0: usize, i1: usize, i2: usize| {
+                let (x0, y0, z0, l0) = (sx_arr[i0], sy_arr[i0], vz[i0], v_lum[i0]);
+                let (x1, y1, z1, l1) = (sx_arr[i1], sy_arr[i1], vz[i1], v_lum[i1]);
+                let (x2, y2, z2, l2) = (sx_arr[i2], sy_arr[i2], vz[i2], v_lum[i2]);
+                let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+                if area.abs() < 0.04 {
+                    return;
+                }
+                let min_x = x0.min(x1).min(x2).floor().max(0.0) as usize;
+                let max_x = (x0.max(x1).max(x2).ceil() as usize).min(SW - 1);
+                let min_y = y0.min(y1).min(y2).floor().max(0.0) as usize;
+                let max_y = (y0.max(y1).max(y2).ceil() as usize).min(SH - 1);
+                if min_x > max_x || min_y > max_y {
+                    return;
+                }
+                let inv_area = 1.0 / area;
+                for py in min_y..=max_y {
+                    let fy = py as f32 + 0.5;
+                    let row_off = py * SW;
+                    for px_i in min_x..=max_x {
+                        let fx = px_i as f32 + 0.5;
+                        let w0 = ((x1 - fx) * (y2 - fy) - (x2 - fx) * (y1 - fy)) * inv_area;
+                        if w0 < -0.02 {
+                            continue;
+                        }
+                        let w1 = ((x2 - fx) * (y0 - fy) - (x0 - fx) * (y2 - fy)) * inv_area;
+                        if w1 < -0.02 {
+                            continue;
+                        }
+                        let w2 = 1.0 - w0 - w1;
+                        if w2 < -0.02 {
+                            continue;
+                        }
+                        let z = w0 * z0 + w1 * z1 + w2 * z2;
+                        let idx = row_off + px_i;
+                        if z > zb[idx] {
+                            zb[idx] = z;
+                            let lum = w0 * l0 + w1 * l1 + w2 * l2;
+                            sb[idx] = eval_rose_color(lum);
+                        }
+                    }
+                }
+            };
+
+            for is_i in 0..SN - 1 {
+                for iw_i in 0..WN - 1 {
+                    let i00 = is_i * WN + iw_i;
+                    let i10 = (is_i + 1) * WN + iw_i;
+                    let i01 = is_i * WN + (iw_i + 1);
+                    let i11 = (is_i + 1) * WN + (iw_i + 1);
+                    raster_tri(i00, i10, i11);
+                    raster_tri(i00, i11, i01);
+                }
+            }
+        }
+    }
+
+    // Soft floating rose ember motes drifting in the studio frame.
+    let n_motes = if animated { 18 } else { 10 };
+    for mi in 0..n_motes {
+        let phase = if animated {
+            (t * (0.28 + 0.14 * rose_hash3(mi, 1, 9)) + rose_hash3(mi, 2, 7)).fract()
+        } else {
+            rose_hash3(mi, 3, 5)
+        };
+        let mx = cx + (rose_hash3(mi, 4, 11) - 0.15) * (SW as f32 * 0.45) + phase * (SW as f32 * 0.28);
+        let my = cy + (rose_hash3(mi, 5, 13) - 0.5) * (SH as f32 * 0.65) - phase * 6.0;
+        let ix = mx.round() as i32;
+        let iy = my.round() as i32;
+        if (1..(SW as i32 - 1)).contains(&ix) && (1..(SH as i32 - 1)).contains(&iy) {
+            let fade = if animated { (phase * std::f32::consts::PI).sin() } else { 0.65 };
+            let c = [245.0 * fade, 130.0 * fade, 185.0 * fade];
+            let p = &mut sb[iy as usize * SW + ix as usize];
+            p[0] = (p[0] + c[0] * 0.7).min(255.0);
+            p[1] = (p[1] + c[1] * 0.7).min(255.0);
+            p[2] = (p[2] + c[2] * 0.7).min(255.0);
+        }
+    }
+
+    // 2x2 downsample SSAA buffer -> TW x TH thumbnail grid.
+    let mut out = Vec::with_capacity(TW * TH);
+    for y in 0..TH {
+        let sy0 = y * 2;
+        let sy1 = sy0 + 1;
+        for x in 0..TW {
+            let sx0 = x * 2;
+            let sx1 = sx0 + 1;
+            let a = sb[sy0 * SW + sx0];
+            let b = sb[sy0 * SW + sx1];
+            let c = sb[sy1 * SW + sx0];
+            let d = sb[sy1 * SW + sx1];
+            out.push([
+                (a[0] + b[0] + c[0] + d[0]) * 0.25,
+                (a[1] + b[1] + c[1] + d[1]) * 0.25,
+                (a[2] + b[2] + c[2] + d[2]) * 0.25,
+            ]);
+        }
+    }
+    out
 }
 
 fn upscale(src: &[[f32; 3]], w: i32, h: i32, radius: f32) -> Vec<u32> {
@@ -1951,5 +2253,13 @@ mod tests {
             let back = hsv_to_rgb(h, s, v);
             assert!((back.0 as i32 - c.0 as i32).abs() <= 1 && (back.1 as i32 - c.1 as i32).abs() <= 1 && (back.2 as i32 - c.2 as i32).abs() <= 1, "{:?} {:?}", c, back);
         }
+    }
+
+    #[test]
+    fn rose_thumb_renders_vivid_3d_petals() {
+        let px = rose_thumb_source(6.0, false);
+        assert_eq!(px.len(), TW * TH);
+        let rose_pixels = px.iter().filter(|p| p[0] > 140.0 && p[0] > p[1] * 1.4).count();
+        assert!(rose_pixels > 250, "expected rich 3D rose pixels, got {rose_pixels}");
     }
 }
