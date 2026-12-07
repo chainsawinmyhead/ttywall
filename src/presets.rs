@@ -2674,16 +2674,16 @@ fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     BOAT_PIX.with_borrow_mut(|pix| {
         pix.resize(pw * ph, (0.0, 0.0, 0.0));
 
-        // Subtle, unobtrusive living animation over the real TLOU ending frame:
-        // - Gentle perspective water ripple distortion & passing sheen over open ocean (y > 0.455)
-        // - Soft smooth mask shielding Ellie & the rowboat hull so they stay solid, with subtle buoyancy
-        // - Delicate drifting coastal fog / breeze veils across the misty sky and horizon
-        let boat_bob = (t * 0.95).sin() * 0.0012;
+        // Living ocean & coastal fog animation over the real TLOU ending frame:
+        // - Clearly visible rolling perspective waves + light-catching crests over open sea
+        // - Expanding subtle ripples right under the boat hull & gentle buoyant float
+        // - Visible wind-swept coastal fog banks & mist specks drifting over the horizon
+        let boat_bob = (t * 1.15).sin() * 0.0038 + (t * 0.62).cos() * 0.0018;
         for py in 0..ph {
             let sy = (py as f32 + 0.5) / h;
             let base_v = ((sy - y0) / draw_h).clamp(0.0, 1.0);
-            let water_zone = smoothstep(0.45, 0.56, base_v);
-            let sky_fog_zone = smoothstep(0.08, 0.38, base_v) * (1.0 - smoothstep(0.46, 0.68, base_v));
+            let water_zone = smoothstep(0.445, 0.54, base_v);
+            let sky_fog_zone = smoothstep(0.04, 0.36, base_v) * (1.0 - smoothstep(0.47, 0.76, base_v));
             let row_off = py * pw;
 
             for px in 0..pw {
@@ -2706,27 +2706,39 @@ fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
                 if ripple_w > 0.002 {
                     let p = (base_v - 0.42).max(0.02);
                     let depth = 0.34 / p;
-                    let w1 = (depth * 3.8 - t * 1.10 + base_u * 7.5).sin();
-                    let w2 = (depth * 9.0 - t * 1.65 - base_u * 13.0).cos();
-                    let amp = ripple_w * (0.45 + 0.55 * (p * 1.7).min(1.0));
-                    u += (w1 * 0.0014 + w2 * 0.0008) * amp;
-                    v += (w1 * 0.0007 - w2 * 0.0005) * amp;
-                    lum_shift += (w1 * 0.016 + w2 * 0.010) * amp * (1.0 + bass * 0.55);
+                    let w1 = (depth * 3.6 - t * 1.45 + base_u * 8.0 + (base_u * 4.5 + t * 0.4).sin() * 0.6).sin();
+                    let w2 = (depth * 8.6 - t * 2.15 - base_u * 13.5).cos();
+                    let amp = ripple_w * (0.45 + 0.55 * (p * 1.65).min(1.0));
+                    u += (w1 * 0.0056 + w2 * 0.0030) * amp;
+                    v += (w1 * 0.0026 - w2 * 0.0016) * amp;
+                    lum_shift += (w1 * 0.044 + w2 * 0.024) * amp * (1.0 + bass * 0.55);
+
+                    // Gently expanding waterline ripples radiating softly from the boat hull.
+                    let dy_wl = base_v - (0.845 + boat_bob);
+                    if dy_wl > -0.04 && dy_wl < 0.14 {
+                        let dr = (base_u - 0.508).hypot(dy_wl * 1.9);
+                        if dr > 0.08 && dr < 0.28 {
+                            let env = (1.0 - (dr - 0.08) / 0.20).clamp(0.0, 1.0).powi(2);
+                            let rw = (dr * 58.0 - t * 2.6).sin();
+                            v += rw * 0.0024 * env * (1.0 - subj);
+                            lum_shift += rw * 0.032 * env * (1.0 - subj);
+                        }
+                    }
                 }
 
-                // Barely perceptible buoyant float on boat+figure + faint hair breeze shimmer.
+                // Gentle buoyant float on boat+figure + breeze sway on loose hair strands.
                 if subj > 0.05 {
                     v += boat_bob * subj;
-                    let hair_w = (1.0 - smoothstep(0.55, 1.05, hd)) * smoothstep(0.51, 0.64, base_v);
-                    u += (t * 2.1 + base_v * 28.0).sin() * 0.0006 * hair_w;
+                    let hair_w = (1.0 - smoothstep(0.55, 1.05, hd)) * smoothstep(0.50, 0.64, base_v);
+                    u += (t * 2.3 + base_v * 26.0).sin() * 0.0020 * hair_w;
                 }
 
-                // Soft wind-borne coastal mist / haze drifting slowly across horizon & water.
+                // Visible wind-swept coastal fog banks drifting slowly across the misty sea & horizon.
                 if sky_fog_zone > 0.005 || water_zone > 0.005 {
-                    let mist1 = noise(base_u * 3.2 - t * 0.036, base_v * 5.8 + t * 0.006, 701) - 0.5;
-                    let mist2 = noise(base_u * 6.5 - t * 0.052, base_v * 11.0, 719) - 0.5;
-                    let wind_k = (sky_fog_zone * 0.75 + water_zone * 0.45) * (1.0 - subj * 0.7);
-                    lum_shift += (mist1 * 0.026 + mist2 * 0.012) * wind_k * (1.0 + bass * 0.30);
+                    let mist1 = noise(base_u * 2.6 - t * 0.075, base_v * 5.2 + t * 0.012, 701) - 0.5;
+                    let mist2 = noise(base_u * 5.5 - t * 0.115, base_v * 9.5 - t * 0.008, 719) - 0.5;
+                    let wind_k = (sky_fog_zone * 0.90 + water_zone * 0.55) * (1.0 - subj * 0.65);
+                    lum_shift += (mist1 * 0.058 + mist2 * 0.026) * wind_k * (1.0 + bass * 0.35);
                 }
 
                 let mut col = sample_baked_bilinear(img, u, v);
@@ -2737,7 +2749,7 @@ fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
                         (col.2 + lum_shift * 0.95).clamp(0.0, 1.0),
                     );
                 } else {
-                    let k = (1.0 + lum_shift * 1.4).clamp(0.75, 1.0);
+                    let k = (1.0 + lum_shift * 1.45).clamp(0.68, 1.0);
                     col = (col.0 * k, col.1 * k, col.2 * k);
                 }
                 if c.custom {
@@ -2745,6 +2757,19 @@ fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
                     col = mix(col, (c.ink.0 * l, c.ink.1 * l, c.ink.2 * l), 0.42);
                 }
                 pix[row_off + px] = col;
+            }
+        }
+
+        // Subtle wind-borne mist & spray motes sweeping softly across the frame.
+        let wind_col = if c.custom { mix((0.46, 0.50, 0.50), c.ink, 0.35) } else { (0.46, 0.50, 0.50) };
+        for mi in 0..24i32 {
+            let phase = (t * (0.26 + 0.16 * hash(mi, 1, 733)) + hash(mi, 2, 739)).fract();
+            let mx = ((hash(mi, 3, 743) + phase * 0.32).fract() * w).round() as i32;
+            let my = (((0.16 + hash(mi, 4, 751) * 0.72 + phase * 0.05).fract()) * h).round() as i32;
+            let life = (phase * PI).sin();
+            if mx >= 0 && my >= 0 && (mx as usize) < pw && (my as usize) < ph {
+                let idx = my as usize * pw + mx as usize;
+                pix[idx] = mix(pix[idx], wind_col, life * 0.22);
             }
         }
 
@@ -2818,33 +2843,61 @@ fn creation_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     let tip_rx = 0.33 + r_reach_x;
     let tip_ry = -0.026 + r_float_y;
 
-    // Sculpted Left Hand (Adam): warm golden-ochre Renaissance lighting from top-left-front.
+    // Sculpted domed surface height profile from signed distance so arms, wrists, and fingers shade
+    // smoothly in 3D instead of collapsing to flat cylindrical normals.
+    #[inline(always)]
+    fn limb_height(d: f32, max_r: f32) -> f32 {
+        let pen = (-d).clamp(0.0, max_r) / max_r;
+        (1.0 - (1.0 - pen).powi(2)).max(0.0).sqrt()
+    }
+
+    // Smooth single-piece anatomical forearm spline (zero joint-bulge creases).
+    #[inline(always)]
+    fn sd_left_forearm(ox: f32, oy: f32) -> f32 {
+        let u = ox.min(-0.78);
+        let t_edge = ((-0.86 - u) / 1.10).clamp(0.0, 1.0);
+        let wrist_dip = (-((u + 0.95) / 0.14).powi(2)).exp();
+        let cy = -0.010 + 0.068 * t_edge.powf(1.15) - 0.008 * (-((u + 0.86) / 0.14).powi(2)).exp();
+        let rad = 0.064 + 0.026 * t_edge - 0.015 * wrist_dip;
+        let dx = (ox - u).max(0.0);
+        dx.hypot(oy - cy) - rad
+    }
+
+    #[inline(always)]
+    fn sd_right_forearm(ox: f32, oy: f32) -> f32 {
+        let u = ox.max(0.76);
+        let t_edge = ((u - 0.84) / 1.10).clamp(0.0, 1.0);
+        let wrist_dip = (-((u - 0.92) / 0.13).powi(2)).exp();
+        let cy = -0.014 - 0.014 * t_edge.powf(1.2) + 0.011 * (-((u - 0.92) / 0.16).powi(2)).exp();
+        let rad = 0.056 + 0.022 * t_edge - 0.013 * wrist_dip;
+        let dx = (u - ox).max(0.0);
+        dx.hypot(oy - cy) - rad
+    }
+
+    // Sculpted Left Hand (Adam): seamless anatomical forearm -> slender wrist -> arched hand crest.
     let eval_left = |px: f32, py: f32| -> (f32, f32) {
         let ox = px - l_reach_x;
-        let oy = (py - l_float_y) * 0.82; // slightly fuller vertical proportion
-        // Forearm entering from lower-left -> arched wrist -> dorsal hand crest.
-        let arm = sd_taper_cap(ox, oy, -edge_ext, 0.068, -0.96, 0.012, 0.092, 0.072);
-        let wrist = sd_taper_cap(ox, oy, -1.02, 0.014, -0.78, -0.016, 0.072, 0.070);
-        let palm = sd_taper_cap(ox, oy, -0.82, -0.020, -0.62, 0.008, 0.072, 0.052);
+        let oy = (py - l_float_y) * 0.82;
+        let arm = sd_left_forearm(ox, oy);
+        let palm = sd_taper_cap(ox, oy, -0.82, -0.016, -0.62, 0.008, 0.066, 0.050);
 
         // Top silhouette finger (furthest index/middle finger arched & lazily drooping).
-        let f_top1 = sd_taper_cap(ox, oy, -0.65, -0.030, -0.50, -0.002 - flex_l * 0.4, 0.027, 0.020);
-        let f_top2 = sd_taper_cap(ox, oy, -0.50, -0.002 - flex_l * 0.4, -0.34, 0.078 - flex_l * 0.7, 0.020, 0.011);
+        let f_top1 = sd_taper_cap(ox, oy, -0.65, -0.028, -0.50, -0.002 - flex_l * 0.4, 0.026, 0.019);
+        let f_top2 = sd_taper_cap(ox, oy, -0.50, -0.002 - flex_l * 0.4, -0.34, 0.078 - flex_l * 0.7, 0.019, 0.011);
         let f_top = smin_d(f_top1, f_top2, 0.018);
 
-        // Foreground drooping middle & ring fingers (staggered slightly below, rich warm shadows between).
-        let f_mid1 = sd_taper_cap(ox, oy, -0.67, -0.006, -0.53, 0.028 - flex_l * 0.2, 0.025, 0.018);
-        let f_mid2 = sd_taper_cap(ox, oy, -0.53, 0.028 - flex_l * 0.2, -0.43, 0.086 - flex_l * 0.4, 0.018, 0.011);
+        // Foreground drooping middle & ring fingers (staggered slightly below, warm shadows between).
+        let f_mid1 = sd_taper_cap(ox, oy, -0.67, -0.005, -0.53, 0.028 - flex_l * 0.2, 0.024, 0.017);
+        let f_mid2 = sd_taper_cap(ox, oy, -0.53, 0.028 - flex_l * 0.2, -0.43, 0.086 - flex_l * 0.4, 0.017, 0.010);
         let f_mid = smin_d(f_mid1, f_mid2, 0.016);
 
-        let f_ring = sd_taper_cap(ox, oy, -0.70, 0.022, -0.51, 0.088, 0.022, 0.012);
+        let f_ring = sd_taper_cap(ox, oy, -0.70, 0.022, -0.51, 0.088, 0.021, 0.012);
         // Relaxed thumb curving forward & slightly downward beneath the palm.
-        let thumb1 = sd_taper_cap(ox, oy, -0.86, 0.030, -0.69, 0.062, 0.031, 0.022);
-        let thumb2 = sd_taper_cap(ox, oy, -0.69, 0.062, -0.57, 0.084, 0.021, 0.013);
+        let thumb1 = sd_taper_cap(ox, oy, -0.86, 0.028, -0.69, 0.060, 0.030, 0.021);
+        let thumb2 = sd_taper_cap(ox, oy, -0.69, 0.060, -0.57, 0.084, 0.020, 0.012);
         let thumb = smin_d(thumb1, thumb2, 0.015);
 
-        let mut d = smin_d(arm, wrist, 0.045);
-        d = smin_d(d, palm, 0.042);
+        let mut d = smin_d(arm, palm, 0.038);
         d = smin_d(d, f_top, 0.026);
         d = smin_d(d, f_mid, 0.022);
         d = smin_d(d, f_ring, 0.020);
@@ -2852,28 +2905,25 @@ fn creation_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
 
         let crease_mid = (1.0 - (f_mid - f_top).abs() / 0.024).clamp(0.0, 1.0);
         let crease_th = (1.0 - (thumb - palm).abs() / 0.028).clamp(0.0, 1.0);
-        let ao = (1.0 - crease_mid * 0.48 - crease_th * 0.42).clamp(0.32, 1.0);
+        let forearm_tendon = smoothstep(-1.55, -0.92, ox) * (-((oy - 0.025) / 0.022).powi(2)).exp() * 0.14;
+        let ao = (1.0 - crease_mid * 0.48 - crease_th * 0.42 - forearm_tendon).clamp(0.32, 1.0);
         (d, ao)
     };
 
-    // Sculpted Right Hand (God): pale alabaster/ivory chiaroscuro light, crisp pointing index + curled fingers!
+    // Sculpted Right Hand (God): seamless anatomical forearm -> slender wrist -> pointing index.
     let eval_right = |px: f32, py: f32| -> (f32, f32) {
         let ox = px - r_reach_x;
         let oy = (py - r_float_y) * 0.82;
-        // Forearm entering smoothly from off-screen right -> slender wrist -> palm.
-        let arm = sd_taper_cap(ox, oy, edge_ext, -0.024, 0.94, -0.022, 0.076, 0.058);
-        let wrist = sd_taper_cap(ox, oy, 0.98, -0.022, 0.72, -0.018, 0.058, 0.054);
-        let palm = sd_taper_cap(ox, oy, 0.78, -0.016, 0.62, -0.010, 0.056, 0.038);
+        let arm = sd_right_forearm(ox, oy);
+        let palm = sd_taper_cap(ox, oy, 0.78, -0.015, 0.62, -0.010, 0.055, 0.038);
 
-        // Iconic straight extended index finger pointing steadily across the void!
+        // Straight extended index finger pointing steadily across the void.
         let idx1 = sd_taper_cap(ox, oy, 0.72, -0.022, 0.52, -0.021, 0.025, 0.018);
         let idx2 = sd_taper_cap(ox, oy, 0.52, -0.021, 0.33, -0.021, 0.018, 0.011);
         let idx_f = smin_d(idx1, idx2, 0.016);
 
-        // Thumb tucked subtly underneath index base.
         let thumb = sd_taper_cap(ox, oy, 0.76, 0.0, 0.54, 0.012, 0.022, 0.014);
 
-        // Graceful curled middle, ring & pinky fingers leaving clear black negative-space gap under index!
         let mid1 = sd_taper_cap(ox, oy, 0.72, 0.008, 0.60, 0.054, 0.022, 0.017);
         let mid2 = sd_taper_cap(ox, oy, 0.60, 0.054, 0.56, 0.102, 0.017, 0.012);
         let mid_f = smin_d(mid1, mid2, 0.014);
@@ -2884,8 +2934,7 @@ fn creation_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
 
         let pinky = sd_taper_cap(ox, oy, 0.88, 0.018, 0.78, 0.090, 0.025, 0.014);
 
-        let mut d = smin_d(arm, wrist, 0.038);
-        d = smin_d(d, palm, 0.034);
+        let mut d = smin_d(arm, palm, 0.034);
         d = smin_d(d, idx_f, 0.020);
         d = smin_d(d, thumb, 0.015);
         d = smin_d(d, mid_f, 0.018);
@@ -2894,7 +2943,8 @@ fn creation_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
 
         let under_idx = (1.0 - (idx_f - mid_f).abs() / 0.032).clamp(0.0, 1.0);
         let curl_shadow = smoothstep(0.02, 0.10, oy);
-        let ao = (1.0 - under_idx * 0.45 - curl_shadow * 0.25).clamp(0.32, 1.0);
+        let forearm_tendon = smoothstep(1.50, 0.88, ox) * (-((oy + 0.018) / 0.020).powi(2)).exp() * 0.14;
+        let ao = (1.0 - under_idx * 0.45 - curl_shadow * 0.25 - forearm_tendon).clamp(0.32, 1.0);
         (d, ao)
     };
 
@@ -2935,27 +2985,30 @@ fn creation_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
                     * (0.045 + 0.22 * spark_power);
                 let mut bg = mix(base_bg, spark_col, aura_glow);
 
-                // Left hand (Adam) SDF + 3D chiaroscuro shading inside tight horizontal bounding box.
+                // Left hand (Adam) SDF + curved 3D chiaroscuro shading inside tight horizontal bounding box.
                 if in_hand_y && sx < -0.26 {
                     let (d, ao) = eval_left(sx, sy);
                     if d < px_aa {
                         let cov = smoothstep(px_aa, -px_aa * 0.7, d);
-                        let gx = eval_left(sx + eps, sy).0 - d;
-                        let gy = eval_left(sx, sy + eps).0 - d;
-                        let nz = (1.0 - (gx * gx + gy * gy) / (eps * eps)).max(0.04).sqrt() * eps;
-                        let n_len = (gx * gx + gy * gy + nz * nz).sqrt().max(1e-6);
-                        let (nx, ny, nzz) = (gx / n_len, gy / n_len, nz / n_len);
+                        let hc = limb_height(d, 0.072);
+                        let hx = limb_height(eval_left(sx + eps, sy).0, 0.072);
+                        let hy = limb_height(eval_left(sx, sy + eps).0, 0.072);
+                        let gx = (hc - hx) / eps;
+                        let gy = (hc - hy) / eps;
+                        let n_len = (gx * gx + gy * gy + 2.25).sqrt();
+                        let (nx, ny, nzz) = (gx / n_len, gy / n_len, 1.50 / n_len);
 
-                        // Warm Renaissance top-left studio lighting + rich sienna/ochre subsurface shadows.
-                        let key = (nx * -0.28 + ny * -0.78 + nzz * 0.56).clamp(0.0, 1.0);
-                        let top_rim = smoothstep(0.15, -0.82, ny) * 0.28;
-                        let skin_tex = 1.0 + (noise(sx * 24.0, sy * 24.0, 503) - 0.5) * 0.05;
-                        let shade = ((key * 0.82 + top_rim + 0.06) * ao * skin_tex).clamp(0.0, 1.0);
+                        // Warm top-front studio key lighting with gradual depth wrap & dark outer falloff.
+                        let key = (nx * -0.22 + ny * -0.74 + nzz * 0.64).clamp(0.0, 1.0);
+                        let top_rim = smoothstep(0.18, -0.78, ny) * 0.22;
+                        let studio_falloff = smoothstep(-edge_ext, -0.68, sx) * 0.55 + 0.45;
+                        let skin_tex = 1.0 + (noise(sx * 24.0, sy * 24.0, 503) - 0.5) * 0.045;
+                        let shade = ((key * 0.78 + top_rim + 0.07) * ao * studio_falloff * skin_tex).clamp(0.0, 1.0);
 
-                        // Authentic warm amber-ochre Renaissance palette matching Adam's hand in the photo!
-                        let c_shadow: Rgb = (0.12, 0.075, 0.032);
-                        let c_mid: Rgb = (0.64, 0.45, 0.22);
-                        let c_hi: Rgb = (0.94, 0.80, 0.53);
+                        // Natural warm bronze-peach flesh tones (eliminates mustard yellow cast).
+                        let c_shadow: Rgb = (0.14, 0.095, 0.078);
+                        let c_mid: Rgb = (0.64, 0.48, 0.38);
+                        let c_hi: Rgb = (0.93, 0.81, 0.71);
                         let mut skin = if shade < 0.48 {
                             mix(c_shadow, c_mid, shade / 0.48)
                         } else {
@@ -2963,31 +3016,33 @@ fn creation_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
                         };
                         // Dynamic spark rim-light illuminating Adam's fingertip & upper knuckles!
                         let d_tip = (sx - tip_lx).hypot(sy - tip_ly);
-                        let tip_lit = (-d_tip * 5.2).exp() * (0.28 + 0.65 * spark_power) * (0.45 + 0.55 * nx.max(0.0));
+                        let tip_lit = (-d_tip * 5.2).exp() * (0.26 + 0.62 * spark_power) * (0.45 + 0.55 * nx.max(0.0));
                         skin = mix(skin, spark_core, tip_lit.clamp(0.0, 0.85));
                         bg = mix(bg, skin, cov);
                     }
                 } else if in_hand_y && sx > 0.25 {
-                    // Right hand (God) SDF + pale alabaster chiaroscuro shading inside right bounding box.
+                    // Right hand (God) SDF + sculpted 3D alabaster chiaroscuro shading inside right bounding box.
                     let (d, ao) = eval_right(sx, sy);
                     if d < px_aa {
                         let cov = smoothstep(px_aa, -px_aa * 0.7, d);
-                        let gx = eval_right(sx + eps, sy).0 - d;
-                        let gy = eval_right(sx, sy + eps).0 - d;
-                        let nz = (1.0 - (gx * gx + gy * gy) / (eps * eps)).max(0.04).sqrt() * eps;
-                        let n_len = (gx * gx + gy * gy + nz * nz).sqrt().max(1e-6);
-                        let (nx, ny, nzz) = (gx / n_len, gy / n_len, nz / n_len);
+                        let hc = limb_height(d, 0.064);
+                        let hx = limb_height(eval_right(sx + eps, sy).0, 0.064);
+                        let hy = limb_height(eval_right(sx, sy + eps).0, 0.064);
+                        let gx = (hc - hx) / eps;
+                        let gy = (hc - hy) / eps;
+                        let n_len = (gx * gx + gy * gy + 2.25).sqrt();
+                        let (nx, ny, nzz) = (gx / n_len, gy / n_len, 1.50 / n_len);
 
-                        // Crisp pale ivory top-front studio light + cool warm-taupe shadows between curled fingers.
-                        let key = (nx * 0.22 + ny * -0.76 + nzz * 0.61).clamp(0.0, 1.0);
-                        let top_rim = smoothstep(0.10, -0.84, ny) * 0.26;
-                        let skin_tex = 1.0 + (noise(sx * 24.0, sy * 24.0, 509) - 0.5) * 0.05;
-                        let shade = ((key * 0.84 + top_rim + 0.08) * ao * skin_tex).clamp(0.0, 1.0);
+                        // Crisp pale ivory top-front studio light + soft chiaroscuro falloff toward outer edge.
+                        let key = (nx * 0.20 + ny * -0.74 + nzz * 0.64).clamp(0.0, 1.0);
+                        let top_rim = smoothstep(0.14, -0.80, ny) * 0.22;
+                        let studio_falloff = smoothstep(edge_ext, 0.68, sx) * 0.52 + 0.48;
+                        let skin_tex = 1.0 + (noise(sx * 24.0, sy * 24.0, 509) - 0.5) * 0.045;
+                        let shade = ((key * 0.80 + top_rim + 0.08) * ao * studio_falloff * skin_tex).clamp(0.0, 1.0);
 
-                        // Authentic pale ivory-peach alabaster palette matching God's hand in the photo!
-                        let c_shadow: Rgb = (0.14, 0.105, 0.082);
-                        let c_mid: Rgb = (0.68, 0.56, 0.45);
-                        let c_hi: Rgb = (0.98, 0.94, 0.88);
+                        let c_shadow: Rgb = (0.14, 0.11, 0.095);
+                        let c_mid: Rgb = (0.68, 0.58, 0.50);
+                        let c_hi: Rgb = (0.98, 0.94, 0.89);
                         let mut skin = if shade < 0.46 {
                             mix(c_shadow, c_mid, shade / 0.46)
                         } else {
