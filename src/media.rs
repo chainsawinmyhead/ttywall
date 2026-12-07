@@ -274,7 +274,7 @@ fn decode_image(path: &Path) -> Option<DecodedMedia> {
         if (g.load_image)(wide.as_ptr(), &mut img) != 0 || img.is_null() {
             return None;
         }
-        decode_image_handle(g, img, 480, 300)
+        decode_image_handle(g, img, 768, 480)
     }
 }
 

@@ -928,7 +928,8 @@ impl AppState {
                             self.update_eye_gaze(0, dt);
                         }
                         if let Ok(mut b0) = self.buf0.lock() {
-                            presets::render(pi, &mut b0, ph);
+                            let aspect = Some(self.renderer.slot_aspect(0, b0.cols, b0.rows));
+                            presets::render_with_aspect(pi, &mut b0, ph, aspect);
                         }
                     }
                     NativeSource::Media(ref path) => {
@@ -966,7 +967,8 @@ impl AppState {
                             self.update_eye_gaze(1, dt);
                         }
                         if let Ok(mut b1) = self.buf1.lock() {
-                            presets::render(pi, &mut b1, ph);
+                            let aspect = Some(self.renderer.slot_aspect(1, b1.cols, b1.rows));
+                            presets::render_with_aspect(pi, &mut b1, ph, aspect);
                         }
                     }
                     NativeSource::Media(ref path) => {

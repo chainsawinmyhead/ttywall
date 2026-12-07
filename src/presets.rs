@@ -212,6 +212,7 @@ pub struct Ctx {
     pub globe_city: u8,
     pub ink: Rgb,
     pub custom: bool,
+    pub screen_aspect: Option<f32>,
 }
 
 pub fn local_hm_sec() -> ((u32, u32), f32) {
@@ -242,6 +243,17 @@ fn utc_hours_and_tz_lon() -> (f32, f32) {
 }
 
 pub fn fill(i: usize, cols: usize, rows: usize, t: f32, out: &mut Vec<Cell>) {
+    fill_with_aspect(i, cols, rows, t, None, out);
+}
+
+pub fn fill_with_aspect(
+    i: usize,
+    cols: usize,
+    rows: usize,
+    t: f32,
+    screen_aspect: Option<f32>,
+    out: &mut Vec<Cell>,
+) {
     out.clear();
     let (hm, sec) = local_hm_sec();
     let (utc_h, tz_lon) = utc_hours_and_tz_lon();
@@ -274,6 +286,7 @@ pub fn fill(i: usize, cols: usize, rows: usize, t: f32, out: &mut Vec<Cell>) {
         globe_city: GLOBE_CITY.load(Ordering::Relaxed),
         ink: to_rgbf(unpack(ink_of(i))),
         custom: INKS[i].load(Ordering::Relaxed) != NONE,
+        screen_aspect,
     };
     if PRESETS[i].0 == "pipes" {
         pipes(cols, rows, &ctx, out);
@@ -318,10 +331,15 @@ thread_local! {
     static SCRATCH: std::cell::RefCell<Vec<Cell>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
 pub fn render(i: usize, buf: &mut TerminalBuffer, t: f32) {
+    render_with_aspect(i, buf, t, None);
+}
+
+pub fn render_with_aspect(i: usize, buf: &mut TerminalBuffer, t: f32, screen_aspect: Option<f32>) {
     let cols = buf.cols;
     SCRATCH.with_borrow_mut(|next| {
-        fill(i, cols, buf.rows, t, next);
+        fill_with_aspect(i, cols, buf.rows, t, screen_aspect, next);
         for y in 0..buf.rows {
             let mut row_dirty = false;
             for x in 0..cols {
@@ -2615,7 +2633,7 @@ fn tlou_ending_image() -> Option<&'static BakedImage> {
     static CACHE: OnceLock<Option<BakedImage>> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            let (w, h, raw) = crate::media::decode_image_from_bytes(TLOU_ENDING_JPG, 640, 360)?;
+            let (w, h, raw) = crate::media::decode_image_from_bytes(TLOU_ENDING_JPG, 960, 540)?;
             let mut rgb = Vec::with_capacity(w * h);
             for ch in raw.chunks_exact(3) {
                 rgb.push((ch[0] as f32 / 255.0, ch[1] as f32 / 255.0, ch[2] as f32 / 255.0));
@@ -2659,7 +2677,7 @@ fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     let ph = (rows * 2).max(2);
     let w = pw as f32;
     let h = ph as f32;
-    let screen_aspect = (w / h).max(0.2);
+    let screen_aspect = c.screen_aspect.unwrap_or_else(|| (w / h).max(0.2));
     let img_aspect = (img.w as f32 / img.h.max(1) as f32).max(0.2);
     let (draw_w, draw_h) = if img_aspect > screen_aspect {
         (img_aspect / screen_aspect, 1.0f32)
@@ -2674,29 +2692,27 @@ fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     BOAT_PIX.with_borrow_mut(|pix| {
         pix.resize(pw * ph, (0.0, 0.0, 0.0));
 
-        // Living ocean & coastal fog animation over the real TLOU ending frame:
-        // - Clearly visible rolling perspective waves + light-catching crests over open sea
-        // - Expanding subtle ripples right under the boat hull & gentle buoyant float
-        // - Visible wind-swept coastal fog banks & mist specks drifting over the horizon
-        let boat_bob = (t * 1.15).sin() * 0.0038 + (t * 0.62).cos() * 0.0018;
+        // Clean anti-aliased ocean swells, soft boat wake rings, and sweeping sea-mist banks
+        // tuned to stay sharp and moire-free up to UltraHd (640x320+).
+        let boat_bob = (t * 1.15).sin() * 0.0022;
         for py in 0..ph {
             let sy = (py as f32 + 0.5) / h;
             let base_v = ((sy - y0) / draw_h).clamp(0.0, 1.0);
-            let water_zone = smoothstep(0.445, 0.54, base_v);
-            let sky_fog_zone = smoothstep(0.04, 0.36, base_v) * (1.0 - smoothstep(0.47, 0.76, base_v));
+            let water_zone = smoothstep(0.46, 0.58, base_v);
+            let sky_fog_zone = smoothstep(0.04, 0.36, base_v) * (1.0 - smoothstep(0.46, 0.74, base_v));
             let row_off = py * pw;
 
             for px in 0..pw {
                 let sx = (px as f32 + 0.5) / w;
                 let base_u = ((sx - x0) / draw_w).clamp(0.0, 1.0);
 
-                // Smooth exclusion mask protecting Ellie's head, torso, arms, and boat hull from wave warp.
-                let hd = ((base_u - 0.520) / 0.044).hypot((base_v - 0.585) / 0.085);
-                let bd = ((base_u - 0.502) / 0.092).hypot((base_v - 0.745) / 0.145);
-                let bt = ((base_u - 0.510) / 0.115).hypot((base_v - 0.822) / 0.072);
-                let subj = (1.0 - smoothstep(0.76, 1.16, hd))
-                    .max(1.0 - smoothstep(0.76, 1.16, bd))
-                    .max(1.0 - smoothstep(0.76, 1.16, bt));
+                // Smooth wide mask shielding Ellie & boat hull so foreground ripples flow cleanly around them.
+                let hd = ((base_u - 0.518) / 0.050).hypot((base_v - 0.590) / 0.095);
+                let bd = ((base_u - 0.502) / 0.100).hypot((base_v - 0.750) / 0.150);
+                let bt = ((base_u - 0.510) / 0.125).hypot((base_v - 0.825) / 0.075);
+                let subj = (1.0 - smoothstep(0.70, 1.25, hd))
+                    .max(1.0 - smoothstep(0.70, 1.25, bd))
+                    .max(1.0 - smoothstep(0.70, 1.25, bt));
                 let ripple_w = water_zone * (1.0 - subj);
 
                 let mut u = base_u;
@@ -2704,41 +2720,42 @@ fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
                 let mut lum_shift = 0.0f32;
 
                 if ripple_w > 0.002 {
-                    let p = (base_v - 0.42).max(0.02);
-                    let depth = 0.34 / p;
-                    let w1 = (depth * 3.6 - t * 1.45 + base_u * 8.0 + (base_u * 4.5 + t * 0.4).sin() * 0.6).sin();
-                    let w2 = (depth * 8.6 - t * 2.15 - base_u * 13.5).cos();
-                    let amp = ripple_w * (0.45 + 0.55 * (p * 1.65).min(1.0));
-                    u += (w1 * 0.0056 + w2 * 0.0030) * amp;
-                    v += (w1 * 0.0026 - w2 * 0.0016) * amp;
-                    lum_shift += (w1 * 0.044 + w2 * 0.024) * amp * (1.0 + bass * 0.55);
+                    // Band-limited perspective depth prevents horizon Nyquist moire on UltraHd displays.
+                    let p = (base_v - 0.44).max(0.0);
+                    let smooth_depth = 0.42 / (p * p + 0.085 * 0.085).sqrt();
+                    let w1 = (smooth_depth * 2.15 - t * 1.40 + (base_u * 4.2 + t * 0.30).sin() * 0.55).sin();
+                    let w2 = (smooth_depth * 3.80 - t * 2.05 - base_u * 5.8).cos();
+                    let near_amp = ripple_w * smoothstep(0.48, 0.70, base_v);
+                    u += (w1 * 0.0022 + w2 * 0.0011) * near_amp;
+                    v += (w1 * 0.0014 - w2 * 0.0007) * near_amp;
+                    lum_shift += (w1 * 0.036 + w2 * 0.018) * ripple_w * (1.0 + bass * 0.50);
 
-                    // Gently expanding waterline ripples radiating softly from the boat hull.
-                    let dy_wl = base_v - (0.845 + boat_bob);
-                    if dy_wl > -0.04 && dy_wl < 0.14 {
-                        let dr = (base_u - 0.508).hypot(dy_wl * 1.9);
-                        if dr > 0.08 && dr < 0.28 {
-                            let env = (1.0 - (dr - 0.08) / 0.20).clamp(0.0, 1.0).powi(2);
-                            let rw = (dr * 58.0 - t * 2.6).sin();
-                            v += rw * 0.0024 * env * (1.0 - subj);
-                            lum_shift += rw * 0.032 * env * (1.0 - subj);
+                    // Soft widening concentric ripples traveling outward around the boat waterline.
+                    let dy_wl = base_v - 0.845;
+                    if dy_wl > -0.04 && dy_wl < 0.15 {
+                        let dr = (base_u - 0.508).hypot(dy_wl * 1.85);
+                        if dr > 0.09 && dr < 0.28 {
+                            let env = (1.0 - (dr - 0.09) / 0.19).clamp(0.0, 1.0).powi(2);
+                            let rw = (dr * 36.0 - t * 2.3).sin();
+                            lum_shift += rw * 0.028 * env * (1.0 - subj);
                         }
                     }
                 }
 
-                // Gentle buoyant float on boat+figure + breeze sway on loose hair strands.
-                if subj > 0.05 {
-                    v += boat_bob * subj;
-                    let hair_w = (1.0 - smoothstep(0.55, 1.05, hd)) * smoothstep(0.50, 0.64, base_v);
-                    u += (t * 2.3 + base_v * 26.0).sin() * 0.0020 * hair_w;
+                // Gentle unified buoyancy inside the boat figure + faint hair breeze shimmer.
+                if subj > 0.35 {
+                    let lift_k = smoothstep(0.35, 0.85, subj);
+                    v += boat_bob * lift_k;
+                    let hair_w = (1.0 - smoothstep(0.45, 0.90, hd)) * smoothstep(0.51, 0.63, base_v);
+                    u += (t * 2.1 + base_v * 20.0).sin() * 0.0012 * hair_w;
                 }
 
-                // Visible wind-swept coastal fog banks drifting slowly across the misty sea & horizon.
+                // Broad silky drifting coastal fog veils gliding across sky & distant water.
                 if sky_fog_zone > 0.005 || water_zone > 0.005 {
-                    let mist1 = noise(base_u * 2.6 - t * 0.075, base_v * 5.2 + t * 0.012, 701) - 0.5;
-                    let mist2 = noise(base_u * 5.5 - t * 0.115, base_v * 9.5 - t * 0.008, 719) - 0.5;
-                    let wind_k = (sky_fog_zone * 0.90 + water_zone * 0.55) * (1.0 - subj * 0.65);
-                    lum_shift += (mist1 * 0.058 + mist2 * 0.026) * wind_k * (1.0 + bass * 0.35);
+                    let mist1 = noise(base_u * 1.85 - t * 0.068, base_v * 3.4 + t * 0.010, 701) - 0.5;
+                    let mist2 = noise(base_u * 3.40 - t * 0.095, base_v * 5.8, 719) - 0.5;
+                    let wind_k = (sky_fog_zone * 0.90 + water_zone * 0.45) * (1.0 - subj * 0.70);
+                    lum_shift += (mist1 * 0.052 + mist2 * 0.022) * wind_k * (1.0 + bass * 0.30);
                 }
 
                 let mut col = sample_baked_bilinear(img, u, v);
@@ -2749,7 +2766,7 @@ fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
                         (col.2 + lum_shift * 0.95).clamp(0.0, 1.0),
                     );
                 } else {
-                    let k = (1.0 + lum_shift * 1.45).clamp(0.68, 1.0);
+                    let k = (1.0 + lum_shift * 1.35).clamp(0.72, 1.0);
                     col = (col.0 * k, col.1 * k, col.2 * k);
                 }
                 if c.custom {
@@ -2757,19 +2774,6 @@ fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
                     col = mix(col, (c.ink.0 * l, c.ink.1 * l, c.ink.2 * l), 0.42);
                 }
                 pix[row_off + px] = col;
-            }
-        }
-
-        // Subtle wind-borne mist & spray motes sweeping softly across the frame.
-        let wind_col = if c.custom { mix((0.46, 0.50, 0.50), c.ink, 0.35) } else { (0.46, 0.50, 0.50) };
-        for mi in 0..24i32 {
-            let phase = (t * (0.26 + 0.16 * hash(mi, 1, 733)) + hash(mi, 2, 739)).fract();
-            let mx = ((hash(mi, 3, 743) + phase * 0.32).fract() * w).round() as i32;
-            let my = (((0.16 + hash(mi, 4, 751) * 0.72 + phase * 0.05).fract()) * h).round() as i32;
-            let life = (phase * PI).sin();
-            if mx >= 0 && my >= 0 && (mx as usize) < pw && (my as usize) < ph {
-                let idx = my as usize * pw + mx as usize;
-                pix[idx] = mix(pix[idx], wind_col, life * 0.22);
             }
         }
 
@@ -3169,12 +3173,12 @@ mod tests {
     #[test]
     fn mistboat_renders_mist_water_and_silhouette() {
         let i = index_of_id("mistboat").unwrap();
-        let mut buf = TerminalBuffer::new(160, 45);
-        render(i, &mut buf, 2.5);
+        let mut buf = TerminalBuffer::new(640, 160);
+        render_with_aspect(i, &mut buf, 2.5, Some(16.0 / 9.0));
         // Upper sky should be lighter slate-mist than foreground lower water.
-        let top_c = buf.cells[2 * 160 + 80].fg;
+        let top_c = buf.cells[8 * 640 + 320].fg;
         let top_lum = (top_c & 0xff) + ((top_c >> 8) & 0xff) + ((top_c >> 16) & 0xff);
-        let bot_c = buf.cells[42 * 160 + 20].fg;
+        let bot_c = buf.cells[150 * 640 + 80].fg;
         let bot_lum = (bot_c & 0xff) + ((bot_c >> 8) & 0xff) + ((bot_c >> 16) & 0xff);
         assert!(top_lum > bot_lum);
     }
