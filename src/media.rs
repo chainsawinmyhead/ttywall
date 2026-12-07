@@ -142,6 +142,7 @@ struct PropertyItem {
 struct GdiplusApi {
     _token: usize,
     load_image: unsafe extern "system" fn(*const u16, *mut *mut c_void) -> i32,
+    load_image_stream: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
     dispose_image: unsafe extern "system" fn(*mut c_void) -> i32,
     get_width: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
     get_height: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
@@ -191,6 +192,7 @@ fn api() -> Option<&'static GdiplusApi> {
         Some(GdiplusApi {
             _token: token,
             load_image: proc!("GdipLoadImageFromFile"),
+            load_image_stream: proc!("GdipLoadImageFromStream"),
             dispose_image: proc!("GdipDisposeImage"),
             get_width: proc!("GdipGetImageWidth"),
             get_height: proc!("GdipGetImageHeight"),
@@ -272,7 +274,57 @@ fn decode_image(path: &Path) -> Option<DecodedMedia> {
         if (g.load_image)(wide.as_ptr(), &mut img) != 0 || img.is_null() {
             return None;
         }
+        decode_image_handle(g, img, 480, 300)
+    }
+}
 
+/// Decodes embedded static image bytes (e.g. JPEG/PNG) into RGB `[u8]` pixels via GDI+.
+pub fn decode_image_from_bytes(bytes: &[u8], max_w: usize, max_h: usize) -> Option<(usize, usize, Vec<u8>)> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let g = api()?;
+    static SH_CREATE_MEM_STREAM: OnceLock<Option<unsafe extern "system" fn(*const u8, u32) -> *mut c_void>> =
+        OnceLock::new();
+    let create_stream = *SH_CREATE_MEM_STREAM.get_or_init(|| unsafe {
+        let dll: Vec<u16> = "shlwapi.dll\0".encode_utf16().collect();
+        let hmod: HMODULE = LoadLibraryW(dll.as_ptr());
+        if hmod == 0 {
+            return None;
+        }
+        GetProcAddress(hmod, b"SHCreateMemStream\0".as_ptr()).map(|p| transmute(p))
+    });
+    let create_stream = create_stream?;
+
+    unsafe {
+        let stream = create_stream(bytes.as_ptr(), bytes.len().min(u32::MAX as usize) as u32);
+        if stream.is_null() {
+            return None;
+        }
+        let mut img: *mut c_void = null_mut();
+        let st = (g.load_image_stream)(stream, &mut img);
+        // Release IStream (vtable slot 2 = IUnknown::Release).
+        let vtbl = *(stream as *const *const usize);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = transmute(*vtbl.add(2));
+        release(stream);
+        if st != 0 || img.is_null() {
+            return None;
+        }
+        let decoded = decode_image_handle(g, img, max_w, max_h)?;
+        let (w, h) = (decoded.width, decoded.height);
+        let mut st = decoded.state.write().ok()?;
+        let frame = st.frames.first_mut()?;
+        Some((w, h, std::mem::take(&mut frame.rgb)))
+    }
+}
+
+unsafe fn decode_image_handle(
+    g: &GdiplusApi,
+    img: *mut c_void,
+    max_static_w: usize,
+    max_static_h: usize,
+) -> Option<DecodedMedia> {
+    {
         let mut src_w = 0u32;
         let mut src_h = 0u32;
         if (g.get_width)(img, &mut src_w) != 0
@@ -319,11 +371,15 @@ fn decode_image(path: &Path) -> Option<DecodedMedia> {
             }
         }
 
-        // Preserve original aspect ratio; static images up to 480x300, animated GIFs up to 320x200.
-        let (max_w, max_h) = if frame_count > 1 { (320.0f32, 200.0f32) } else { (480.0f32, 300.0f32) };
+        // Preserve original aspect ratio; static images up to max_static, animated GIFs up to 320x200.
+        let (max_w, max_h) = if frame_count > 1 {
+            (320.0f32, 200.0f32)
+        } else {
+            (max_static_w.max(1) as f32, max_static_h.max(1) as f32)
+        };
         let scale = (max_w / src_w as f32).min(max_h / src_h as f32).min(1.0);
-        let dst_w = ((src_w as f32 * scale).round() as usize).clamp(1, 480);
-        let dst_h = ((src_h as f32 * scale).round() as usize).clamp(1, 300);
+        let dst_w = ((src_w as f32 * scale).round() as usize).clamp(1, max_static_w.max(320));
+        let dst_h = ((src_h as f32 * scale).round() as usize).clamp(1, max_static_h.max(200));
 
         let screen_dc = GetDC(0);
         let hdc = CreateCompatibleDC(screen_dc);
