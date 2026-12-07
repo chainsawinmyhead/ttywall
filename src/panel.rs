@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
 use crate::config::{Lang, SleepMode};
 use crate::desktop::SecondMonitorMode;
 use crate::presets::{self, PRESETS};
-use crate::renderer::{DisplayMode, FontPreset, IslandContent, IslandSize, IslandStyle};
+use crate::renderer::{DisplayMode, FontPreset, IslandContent, IslandSize, IslandStyle, IslandTheme};
 use crate::taskbar_fx::TaskbarStyle;
 use crate::terminal::{Cell, rgb};
 use crate::tray;
@@ -62,6 +62,7 @@ pub enum PanelCommand {
     SetIslandContent(IslandContent),
     SetIslandSize(IslandSize),
     SetIslandStyle(IslandStyle),
+    SetIslandTheme(IslandTheme),
     LyricsNudge(f32),
     ToggleDesktopIcons,
     ResetSettings,
@@ -112,6 +113,8 @@ pub struct PanelView<'a> {
     pub island_size1: IslandSize,
     pub island_style0: IslandStyle,
     pub island_style1: IslandStyle,
+    pub island_theme0: IslandTheme,
+    pub island_theme1: IslandTheme,
     pub island_content0: IslandContent,
     pub island_content1: IslandContent,
     pub island_bass0: bool,
@@ -889,7 +892,7 @@ impl ControlPanel {
     }
 
     pub fn clear_thumb(&mut self, i: usize) {
-        let slot = if i < 4 { i } else { i + FEATURED_BATS.len() };
+        let slot = if i < 5 { i } else { i + FEATURED_BATS.len() };
         if let Some(t) = self.thumbs.get_mut(slot) {
             *t = None;
         }
@@ -1644,7 +1647,7 @@ impl ControlPanel {
             })
         };
 
-        let split_at = 4usize.min(PRESETS.len());
+        let split_at = 5usize.min(PRESETS.len());
         let total_cards = FEATURED_BATS.len() + PRESETS.len();
         let cols = 3;
         let gx = self.px(16);
@@ -1813,10 +1816,10 @@ impl ControlPanel {
         let mut y = hdr_h + self.px(4) - off;
         y = self.paint_notice_banners(dc, v, x0, y + self.px(6), right, f_small) - self.px(6);
         let edit_m1 = dual && self.selected_monitor_tab == 1;
-        let (dm, fp, sm, isl, isz, ist, ic, ib, ihide) = if edit_m1 {
-            (v.mode1, v.font1, v.sleep_mode1, v.island1, v.island_size1, v.island_style1, v.island_content1, v.island_bass1, v.island_auto_hide1)
+        let (dm, fp, sm, isl, isz, ist, ith, ic, ib, ihide) = if edit_m1 {
+            (v.mode1, v.font1, v.sleep_mode1, v.island1, v.island_size1, v.island_style1, v.island_theme1, v.island_content1, v.island_bass1, v.island_auto_hide1)
         } else {
-            (v.mode0, v.font0, v.sleep_mode0, v.island0, v.island_size0, v.island_style0, v.island_content0, v.island_bass0, v.island_auto_hide0)
+            (v.mode0, v.font0, v.sleep_mode0, v.island0, v.island_size0, v.island_style0, v.island_theme0, v.island_content0, v.island_bass0, v.island_auto_hide0)
         };
         let active_path = if edit_m1 { v.active1 } else { v.active0 };
         let active_preset = active_path.and_then(presets::index_of);
@@ -1885,6 +1888,7 @@ impl ControlPanel {
             sec_island.push(("island_bass", t("движение под басс", "react to bass").into()));
             sec_island.push(("island_hide", t("скрывать на паузе", "hide on pause").into()));
             sec_island.push(("island_style", t("вид айланда", "island style").into()));
+            sec_island.push(("island_theme", t("тема айланда", "island theme").into()));
             sec_island.push(("island_size", t("размер айланда", "island size").into()));
         }
         sections.push((t("динамик айланд", "dynamic island"), sec_island));
@@ -2059,6 +2063,14 @@ impl ControlPanel {
                             [("капсула", IslandStyle::Pill), ("чёлка", IslandStyle::Notch)]
                         };
                         self.segmented(dc, ctrl, id, &opts, ist, f_small, PanelCommand::SetIslandStyle);
+                    }
+                    "island_theme" => {
+                        let opts = if en {
+                            [("dark", IslandTheme::Dark), ("wallpaper", IslandTheme::Adaptive), ("oled", IslandTheme::Oled)]
+                        } else {
+                            [("тёмная", IslandTheme::Dark), ("под обои", IslandTheme::Adaptive), ("oled", IslandTheme::Oled)]
+                        };
+                        self.segmented(dc, ctrl, id, &opts, ith, f_small, PanelCommand::SetIslandTheme);
                     }
                     "island_size" => {
                         let opts = if en {

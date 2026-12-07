@@ -10,6 +10,7 @@ pub const PRESETS: &[(&str, &str, &str, (u8, u8, u8))] = &[
     ("crimsoneye", "Алый глаз", "радужки", (225, 28, 44)),
     ("eye", "Глаз", "капилляров", (230, 52, 62)),
     ("fogwalk", "Туманное поле", "тумана", (174, 176, 180)),
+    ("mistboat", "Лодка в тумане", "тумана", (132, 146, 148)),
     ("blackhole", "Чёрная дыра", "диска", (255, 165, 85)),
     ("galaxy", "Галактика", "галактики", (110, 80, 230)),
     ("aurora", "Северное сияние", "сияния", (40, 240, 140)),
@@ -35,6 +36,7 @@ const PRESETS_EN: &[(&str, &str)] = &[
     ("Crimson Eye", "iris"),
     ("Watching Eye", "veins"),
     ("Gray Field", "fog"),
+    ("Misty Boat", "mist"),
     ("Black Hole", "disk"),
     ("Galaxy", "galaxy"),
     ("Aurora", "aurora"),
@@ -284,6 +286,10 @@ pub fn fill(i: usize, cols: usize, rows: usize, t: f32, out: &mut Vec<Cell>) {
         fogwalk(cols, rows, &ctx, out);
         return;
     }
+    if PRESETS[i].0 == "mistboat" {
+        mistboat(cols, rows, &ctx, out);
+        return;
+    }
     if PRESETS[i].0 == "eye" {
         watching_eye_frame(cols, rows, &ctx, out);
         return;
@@ -294,6 +300,10 @@ pub fn fill(i: usize, cols: usize, rows: usize, t: f32, out: &mut Vec<Cell>) {
     }
     if PRESETS[i].0 == "creation" {
         creation_frame(cols, rows, &ctx, out);
+        return;
+    }
+    if PRESETS[i].0 == "clock" {
+        clock_frame(cols, rows, &ctx, out);
         return;
     }
     for y in 0..rows {
@@ -789,6 +799,79 @@ const DIGITS: [u16; 11] = [
     0b111_101_111_001_111,
     0b000_010_000_010_000,
 ];
+
+fn clock_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
+    let (w, h) = (cols as f32, rows as f32);
+    let k = 0.5 + 0.5 * (c.t * 0.05).sin();
+    let top_bg = mix((0.05, 0.05, 0.12), (0.1, 0.04, 0.12), k);
+    let show_sec = c.clock_sec;
+    let total_cols = if show_sec { 31.0 } else { 19.0 };
+    let total_cols_i = total_cols as i32;
+    let s = ((w / if show_sec { 70.0 } else { 46.0 }).min(h / 9.0)).floor().max(1.0);
+    let (cw, ch) = (2.0 * s, s);
+    let text_w = total_cols * cw;
+    let (ox, oy) = ((w - text_w) * 0.5, (h - 5.0 * ch) * 0.5);
+    let (hh_raw, mm) = c.hm;
+    let (hh, is_pm) = if c.clock_12h {
+        (if hh_raw % 12 == 0 { 12 } else { hh_raw % 12 }, hh_raw >= 12)
+    } else {
+        (hh_raw, false)
+    };
+    let ss = (c.sec.floor() as u32).min(59);
+    let glyphs = [hh / 10, hh % 10, 10, mm / 10, mm % 10, 10, ss / 10, ss % 10];
+    let bar_y = (oy + 5.0 * ch + ch.max(2.0)).floor() as i32;
+    let tag_w = if c.clock_12h { 3.0 } else { 0.0 };
+    let bar_w = (text_w - tag_w).max(4.0);
+    let prog = c.sec / 60.0;
+
+    let x_start = ox.floor().max(0.0) as usize;
+    let x_end = (ox + text_w).ceil().min(w).max(0.0) as usize;
+
+    out.resize(cols * rows, Cell::default());
+    for y in 0..rows {
+        let yf = y as f32;
+        let bg = bgo(mix(top_bg, (0.02, 0.06, 0.1), yf / h.max(1.0)));
+        let bg_cell = cell(' ', bg, bg);
+        let row = &mut out[y * cols..(y + 1) * cols];
+        row.fill(bg_cell);
+
+        let gy = ((yf - oy) / ch).floor() as i32;
+        if (0..5).contains(&gy) {
+            let fg = if c.custom { c.ink } else { mix((0.55, 0.75, 1.0), (1.0, 0.6, 0.85), yf / h.max(1.0)) };
+            let fg_cell = cell('█', fg, bg);
+            for x in x_start..x_end {
+                let gx = ((x as f32 - ox) / cw).floor() as i32;
+                if (0..total_cols_i).contains(&gx) && gx % 4 != 3 {
+                    let glyph = glyphs[(gx / 4) as usize] as usize;
+                    let bit = 14 - (gy * 3 + gx % 4);
+                    if DIGITS[glyph] >> bit & 1 == 1 {
+                        row[x] = fg_cell;
+                    }
+                }
+            }
+        } else if y as i32 == bar_y {
+            let fg = if c.custom { c.ink } else { mix((0.55, 0.75, 1.0), (1.0, 0.6, 0.85), yf / h.max(1.0)) };
+            let on_cell = cell('━', fg, bg);
+            let off_cell = cell('─', scale(fg, 0.25), bg);
+            let tag_fg = scale(fg, 0.8);
+            let tag = if is_pm { ['P', 'M'] } else { ['A', 'M'] };
+            for x in x_start..x_end {
+                let xf = x as f32;
+                if xf >= ox && xf < ox + text_w {
+                    let rel = xf - ox;
+                    if c.clock_12h && rel >= bar_w + 1.0 {
+                        let idx = (rel - (bar_w + 1.0)).floor() as usize;
+                        if idx < 2 {
+                            row[x] = cell(tag[idx], tag_fg, bg);
+                        }
+                    } else if rel < bar_w {
+                        row[x] = if rel / bar_w < prog { on_cell } else { off_cell };
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn clock(x: f32, y: f32, c: &Ctx) -> Cell {
     let (w, h) = (c.cols, c.rows);
@@ -2519,6 +2602,294 @@ thread_local! {
     static CR_PIX: std::cell::RefCell<Vec<Rgb>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+thread_local! {
+    static BOAT_PIX: std::cell::RefCell<Vec<Rgb>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
+    // Misty coastal ocean & silhouette in a wooden rowboat (TLOU2 main-menu atmosphere) with living animations:
+    // 1. Perspective ocean swells & shimmering wave ripples rolling slowly under heavy fog.
+    // 2. Gentle buoyant rocking + roll sway of the rowboat and figure synced to the waves.
+    // 3. Expanding concentric wake ripples & wavily-refracted silhouette reflection in dark water.
+    // 4. Drifting overcast fog bank wisps, subtle breathing/wind sway, and faint bass reactivity.
+    let pw = cols.max(1);
+    let ph = (rows * 2).max(2);
+    let w = pw as f32;
+    let h = ph as f32;
+    let aspect = (w / h).max(0.5);
+    let t = c.t;
+    let bass = c.bass;
+    let horizon = 0.435f32;
+    let boat_wl = 0.655f32;
+
+    let tint_sea = |g: f32, depth_k: f32| -> Rgb {
+        let g = g.clamp(0.0, 1.0);
+        // Cool slate-olive mist highlight melting into dark slate-teal ocean depth.
+        let base = (
+            (g * (0.85 - depth_k * 0.08)).clamp(0.0, 1.0),
+            (g * (0.93 + (1.0 - depth_k) * 0.01)).clamp(0.0, 1.0),
+            (g * (0.94 + depth_k * 0.03)).clamp(0.0, 1.0),
+        );
+        if c.custom {
+            mix(base, (c.ink.0 * g, c.ink.1 * g, c.ink.2 * g), 0.36)
+        } else {
+            base
+        }
+    };
+    let tint_obj = |col: Rgb| -> Rgb {
+        if c.custom {
+            let l = (0.299 * col.0 + 0.587 * col.1 + 0.114 * col.2).clamp(0.0, 1.0);
+            mix(col, (c.ink.0 * l, c.ink.1 * l, c.ink.2 * l), 0.30)
+        } else {
+            col
+        }
+    };
+
+    let fog_hor_col = tint_sea(0.495 + bass * 0.03, 0.15);
+
+    BOAT_PIX.with_borrow_mut(|pix| {
+        pix.resize(pw * ph, fog_hor_col);
+
+        let bob_y = (t * 1.15).sin() * 0.0052 + (t * 0.61).cos() * 0.0024 + bass * 0.0035;
+        let roll = (t * 0.82).sin() * 0.022 + (t * 0.39).cos() * 0.010;
+        let (roll_s, roll_c) = roll.sin_cos();
+        let breath = (t * 1.35).sin() * 0.0016;
+        let head_sway = (t * 0.52).sin() * 0.0028;
+
+        // 1. Overcast foggy sky & rolling perspective ocean water + broken reflection & expanding wake rings.
+        for py in 0..ph {
+            let v = (py as f32 + 0.5) / h;
+            let row_off = py * pw;
+            if v < horizon {
+                let sky_k = (v / horizon).clamp(0.0, 1.0);
+                for px in 0..pw {
+                    let x_norm = (px as f32 + 0.5) / w;
+                    let ux = (x_norm - 0.5) * aspect;
+                    let c1 = noise(ux * 0.85 + t * 0.014, v * 3.8, 701);
+                    let c2 = noise(ux * 2.2 - t * 0.009, v * 7.6, 709);
+                    let clouds = (c1 - 0.5) * 0.055 + (c2 - 0.5) * 0.024;
+                    let vig = ((ux / aspect).abs().powi(2) * 0.045) + (1.0 - sky_k).powi(2) * 0.125;
+                    let mut lum = 0.39 + 0.125 * sky_k.powf(1.25) - vig + clouds;
+
+                    // Soft misty horizon haze band near water line.
+                    let mist_band = (-((horizon - v) / 0.085).powi(2)).exp() * 0.045;
+                    lum += mist_band + bass * 0.020 * sky_k;
+                    pix[row_off + px] = tint_sea(lum, 0.08 * (1.0 - sky_k));
+                }
+            } else {
+                let p = (v - horizon).max(0.0022);
+                let depth = 0.36 / p;
+                let fog_melt = (-p * 7.2).exp().clamp(0.0, 1.0);
+                let depth_shade = (1.0 - fog_melt).clamp(0.0, 1.0);
+
+                for px in 0..pw {
+                    let x_norm = (px as f32 + 0.5) / w;
+                    let ux = (x_norm - 0.5) * aspect;
+                    let wx = ux * (0.50 + depth * 0.25);
+
+                    // Layered diagonal ocean swells & choppy ripples rolling slowly toward camera.
+                    let ph1 = depth * 1.55 - t * 1.05 + (wx * 1.45 + t * 0.14).sin() * 0.72;
+                    let ph2 = depth * 4.40 - t * 1.75 + wx * 2.9 + (wx * 4.5 - t * 0.32).sin() * 0.75;
+                    let ph3 = depth * 10.5 + t * 1.25 - wx * 7.8;
+                    let wave_n = noise(wx * 3.1 + t * 0.05, depth * 0.62 - t * 0.16, 719) - 0.5;
+
+                    let d_wave = ph1.cos() * 0.44 + ph2.cos() * (0.36 + bass * 0.18) + ph3.cos() * 0.20 + wave_n * 0.60;
+                    let sheen = (d_wave * 0.5 + 0.5).clamp(0.0, 1.0);
+                    let crest = sheen.powf(1.55);
+
+                    let trough_l = 0.145 + 0.11 * (1.0 - depth_shade);
+                    let crest_l = 0.355 + bass * 0.04;
+                    let mut water_l = trough_l + (crest_l - trough_l) * crest;
+
+                    // Subtle side vignette darkening near outer foreground water corners.
+                    let edge_vig = ((ux / aspect).abs().powi(2) * 0.060 + p * 0.065) * depth_shade;
+                    water_l -= edge_vig;
+
+                    // Soft widening concentric wake ripples drifting from the boat.
+                    let wl_y = boat_wl + bob_y;
+                    let dy_w = v - wl_y;
+                    if dy_w > -0.025 && dy_w < 0.18 {
+                        let dr = (ux * 0.88).hypot(dy_w * 2.20);
+                        if dr > 0.060 && dr < 0.28 {
+                            let ring_env = (1.0 - (dr - 0.060) / 0.220).clamp(0.0, 1.0).powi(2);
+                            let ring_wave = (dr * 54.0 - t * 2.3).sin() * 0.5 + 0.5;
+                            water_l += ring_wave * ring_env * 0.055;
+                        }
+                    }
+
+                    // Wavy broken dark silhouette reflection directly beneath the figure & boat.
+                    if dy_w > 0.0 && dy_w < 0.19 && ux.abs() < 0.11 {
+                        let wob = (dy_w * 88.0 + t * 2.4).sin() * 0.007;
+                        let r_u = ux + wob;
+                        let boat_refl = smoothstep(0.10, 0.032, r_u.abs()) * (1.0 - dy_w / 0.068).clamp(0.0, 1.0);
+                        let body_refl = smoothstep(0.044, 0.008, r_u.abs()) * (1.0 - dy_w / 0.165).clamp(0.0, 1.0);
+                        let break_k = 0.32 + 0.68 * crest;
+                        water_l *= 1.0 - (boat_refl * 0.46 + body_refl * 0.36) * (1.0 - break_k * 0.62);
+                    }
+
+                    let mut col = tint_sea(water_l, 0.24 + depth_shade * 0.65);
+                    col = mix(col, fog_hor_col, fog_melt.powf(0.70));
+
+                    // Soft horizon fog blur across the waterline.
+                    let hor_blend = smoothstep(0.0, 0.042, p);
+                    col = mix(fog_hor_col, col, hor_blend);
+
+                    // Low drifting mist veil creeping slowly over the water.
+                    let mist_wisp = noise(ux * 1.4 - t * 0.045, v * 5.2 + 3.1, 727);
+                    let mist_a = smoothstep(0.54, 0.90, mist_wisp) * (0.16 - p * 0.16).clamp(0.0, 0.16);
+                    pix[row_off + px] = mix(col, fog_hor_col, mist_a);
+                }
+            }
+        }
+
+        // 2. Boat & seated Ellie silhouette centered on the calm horizon axis.
+        let center_y = boat_wl + bob_y;
+        let min_x = (((0.5 - 0.14 / aspect) * w).floor() as i32).max(0);
+        let max_x = (((0.5 + 0.14 / aspect) * w).ceil() as i32).min(pw as i32 - 1);
+        let min_y = (((center_y - 0.20) * h).floor() as i32).max(0);
+        let max_y = (((center_y + 0.05) * h).ceil() as i32).min(ph as i32 - 1);
+
+        let blend_px = |pix: &mut [Rgb], ix: i32, iy: i32, col: Rgb, a: f32| {
+            if ix >= 0 && iy >= 0 && (ix as usize) < pw && (iy as usize) < ph && a > 0.002 {
+                let idx = iy as usize * pw + ix as usize;
+                pix[idx] = mix(pix[idx], col, a.clamp(0.0, 1.0));
+            }
+        };
+
+        let seg_dist = |px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32| -> f32 {
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let l2 = (dx * dx + dy * dy).max(1e-7);
+            let k = (((px - x0) * dx + (py - y0) * dy) / l2).clamp(0.0, 1.0);
+            (px - (x0 + dx * k)).hypot(py - (y0 + dy * k))
+        };
+
+        let hull_dark = tint_obj((0.085, 0.105, 0.115));
+        let hull_wood = tint_obj((0.155, 0.185, 0.195));
+        let hull_rim = tint_obj((0.52, 0.56, 0.56));
+        let skin_shadow = tint_obj((0.17, 0.135, 0.125));
+        let skin_mid = tint_obj((0.28, 0.22, 0.20));
+        let shirt_shadow = tint_obj((0.25, 0.24, 0.20));
+        let shirt_base = tint_obj((0.46, 0.44, 0.34));
+        let shirt_light = tint_obj((0.55, 0.53, 0.42));
+        let hair_dark = tint_obj((0.09, 0.075, 0.07));
+        let hair_rim = tint_obj((0.24, 0.22, 0.21));
+        let aa = 1.10 / h;
+
+        for iy in min_y..=max_y {
+            let v = (iy as f32 + 0.5) / h;
+            for ix in min_x..=max_x {
+                let x_norm = (ix as f32 + 0.5) / w;
+                let ux = (x_norm - 0.5) * aspect;
+                let dy = v - center_y;
+                // Rotate into gently rocking boat-local coordinates (x right, y down from waterline).
+                let lx = ux * roll_c - dy * roll_s;
+                let ly = ux * roll_s + dy * roll_c;
+
+                // a) Weathered rowboat stern & pale starboard gunwale rim sitting in the water.
+                if ly > -0.022 && ly < 0.024 && lx.abs() < 0.115 {
+                    let hull_curve = 0.011 * (lx / 0.096).powi(2);
+                    let top_edge = -0.016 + hull_curve;
+                    let bot_edge = 0.012 + (1.0 - (lx / 0.096).powi(2)).max(0.0) * 0.008;
+                    let half_w = 0.092 + (ly * 0.5).clamp(-0.012, 0.012);
+                    let in_x = ((half_w - lx.abs()) / aa).clamp(0.0, 1.0);
+                    let in_y = ((ly - top_edge) / aa).clamp(0.0, 1.0) * ((bot_edge - ly) / aa).clamp(0.0, 1.0);
+                    let boat_cov = in_x * in_y;
+                    if boat_cov > 0.01 {
+                        let depth_in = ((ly - top_edge) / (bot_edge - top_edge).max(0.004)).clamp(0.0, 1.0);
+                        let mut bc = mix(hull_dark, hull_wood, depth_in * 0.65);
+                        // Bright pale fog catchlight along the right boat gunwale extending outward from elbow.
+                        let right_rim = smoothstep(0.028, 0.085, lx) * (1.0 - smoothstep(0.0, 0.010, (ly - top_edge).abs()));
+                        bc = mix(bc, hull_rim, right_rim * 0.92);
+                        blend_px(pix, ix, iy, bc, boat_cov * 0.96);
+                    }
+                }
+
+                // b) Seated arms close to shoulders, elbows resting naturally inward on boat sides.
+                let l_arm = seg_dist(lx, ly, -0.027, -0.072 - breath, -0.049, -0.032 - breath * 0.5)
+                    .min(seg_dist(lx, ly, -0.049, -0.032 - breath * 0.5, -0.038, -0.004));
+                let r_arm = seg_dist(lx, ly, 0.027, -0.072 - breath, 0.049, -0.032 - breath * 0.5)
+                    .min(seg_dist(lx, ly, 0.049, -0.032 - breath * 0.5, 0.038, -0.004));
+                let arm_d = l_arm.min(r_arm);
+                let arm_r = 0.0108f32;
+                let arm_cov = ((arm_r + aa * 0.5 - arm_d) / aa).clamp(0.0, 1.0);
+                if arm_cov > 0.01 && ly < 0.005 {
+                    let shade_a = (1.0 - (arm_d / arm_r).clamp(0.0, 1.0) * 0.45)
+                        * (0.62 + 0.38 * smoothstep(-0.02, -0.08, ly));
+                    let side_rim = smoothstep(0.036, 0.056, lx.abs()) * 0.28;
+                    let acol = mix(skin_shadow, skin_mid, (shade_a + side_rim).clamp(0.0, 1.0));
+                    blend_px(pix, ix, iy, acol, arm_cov * 0.97);
+                }
+
+                // c) Torso / olive tank top sloping smoothly from hunched shoulders.
+                if ly >= -0.084 - breath && ly <= 0.002 {
+                    let yt = ((ly - (-0.082 - breath)) / 0.082).clamp(0.0, 1.0);
+                    let half_tw = 0.024 + 0.008 * smoothstep(0.0, 0.25, yt) - 0.006 * smoothstep(0.45, 1.0, yt);
+                    let sh_drop = 0.009 * (lx / half_tw.max(0.01)).powi(2);
+                    let top_l = -0.082 - breath + sh_drop;
+                    let c_x = ((half_tw - lx.abs()) / aa).clamp(0.0, 1.0);
+                    let c_y = ((ly - top_l) / aa).clamp(0.0, 1.0) * ((0.001 - ly) / aa).clamp(0.0, 1.0);
+                    let t_cov = c_x * c_y;
+                    if t_cov > 0.01 {
+                        let edge_fold = smoothstep(0.0, 0.024, lx.abs());
+                        let fold_mid = (-((lx - 0.002) / 0.008).powi(2)).exp() * 0.26;
+                        let sh_glow = (1.0 - yt) * 0.34;
+                        let lit = (0.46 + 0.30 * edge_fold + sh_glow - fold_mid - yt * 0.26).clamp(0.0, 1.0);
+                        let mut tc = mix(shirt_shadow, shirt_base, lit);
+                        tc = mix(tc, shirt_light, (lit - 0.65).max(0.0) * 1.35);
+                        let strap = smoothstep(0.007, 0.002, (lx.abs() - 0.016).abs()) * (1.0 - yt * 0.5);
+                        tc = mix(tc, shirt_shadow, strap * 0.38);
+                        blend_px(pix, ix, iy, tc, t_cov * 0.98);
+                    }
+                }
+
+                // d) Neck & head slightly tilted forward with tied-back hair.
+                let hx = lx - head_sway;
+                let hy = ly - (-0.104 - breath * 0.7);
+                let neck_d = seg_dist(hx, ly, 0.0, -0.083 - breath, 0.0, -0.095);
+                let neck_cov = ((0.0095 - neck_d) / aa).clamp(0.0, 1.0);
+                if neck_cov > 0.01 {
+                    blend_px(pix, ix, iy, skin_shadow, neck_cov * 0.96);
+                }
+
+                let head_r = (hx / 0.021).hypot(hy / 0.024);
+                let head_cov = ((1.03 - head_r) / (aa / 0.022)).clamp(0.0, 1.0);
+                let bun_r = ((hx + head_sway * 1.3) / 0.010).hypot((hy - 0.019) / 0.012);
+                let bun_cov = ((1.02 - bun_r) / (aa / 0.010)).clamp(0.0, 1.0);
+                let h_cov = head_cov.max(bun_cov);
+                if h_cov > 0.01 {
+                    let crown = (-((hy + 0.015) / 0.012).powi(2)).exp() * (1.0 - (hx / 0.021).powi(2)).max(0.0);
+                    let edge_rim = smoothstep(0.70, 1.0, head_r) * 0.38;
+                    let hc = mix(hair_dark, hair_rim, (crown * 0.42 + edge_rim).clamp(0.0, 0.60));
+                    blend_px(pix, ix, iy, hc, h_cov * 0.99);
+                }
+            }
+        }
+
+        // 3. Soft drifting sea-mist drizzle specks catching overcast sky light.
+        for mi in 0..22i32 {
+            let phase = (t * (0.22 + 0.14 * hash(mi, 1, 733)) + hash(mi, 2, 739)).fract();
+            let mx = ((hash(mi, 3, 743) + phase * 0.18).fract() * w).round() as i32;
+            let my = (((0.18 + hash(mi, 4, 751) * 0.72 + phase * 0.08).fract()) * h).round() as i32;
+            let life = (phase * PI).sin();
+            if mx >= 0 && my >= 0 && (mx as usize) < pw && (my as usize) < ph {
+                let idx = my as usize * pw + mx as usize;
+                pix[idx] = mix(pix[idx], fog_hor_col, life * 0.24);
+            }
+        }
+
+        // 4. Pack 1:1 into 24-bit half-block terminal cells ('▀').
+        out.reserve(cols * rows);
+        for ry in 0..rows {
+            let r_top = (ry * 2) * pw;
+            let r_bot = (ry * 2 + 1) * pw;
+            for rx in 0..cols {
+                out.push(cell('▀', pix[r_top + rx], pix[r_bot + rx]));
+            }
+        }
+    });
+}
+
 fn creation_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
     // Creation of Adam chiaroscuro hands on pitch-black void with living animations:
     // 1. Slow breathing reach: both hands float gently & draw closer on a calm cycle.
@@ -2844,6 +3215,7 @@ mod tests {
             "crimsoneye",
             "eye",
             "fogwalk",
+            "mistboat",
             "blackhole",
             "galaxy",
             "aurora",
@@ -2867,6 +3239,19 @@ mod tests {
             eprintln!("{} {} cells in {} ms", id, ink, ms);
             assert!(ink > 20 && ms < 30, "{}", id);
         }
+    }
+
+    #[test]
+    fn mistboat_renders_mist_water_and_silhouette() {
+        let i = index_of_id("mistboat").unwrap();
+        let mut buf = TerminalBuffer::new(160, 45);
+        render(i, &mut buf, 2.5);
+        // Upper sky should be lighter slate-mist than foreground lower water.
+        let top_c = buf.cells[2 * 160 + 80].fg;
+        let top_lum = (top_c & 0xff) + ((top_c >> 8) & 0xff) + ((top_c >> 16) & 0xff);
+        let bot_c = buf.cells[42 * 160 + 20].fg;
+        let bot_lum = (bot_c & 0xff) + ((bot_c >> 8) & 0xff) + ((bot_c >> 16) & 0xff);
+        assert!(top_lum > bot_lum);
     }
 }
 

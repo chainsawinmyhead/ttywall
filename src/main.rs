@@ -41,10 +41,10 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, EnumWindows, FindWindowW,
-    BringWindowToTop, GetClassNameW, GetCursorPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, GetForegroundWindow, GetWindowLongW, GWL_EXSTYLE, IsIconic, IsZoomed, GetMessageW, GetWindowRect, HICON, HTCAPTION,
+    BringWindowToTop, GetClassNameW, GetCursorPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, GetWindowLongW, GWL_EXSTYLE, IsIconic, IsZoomed, GetMessageW, GetWindowRect, HICON, HTCAPTION,
     HTTRANSPARENT, ICON_BIG, ICON_SMALL, IDC_ARROW, IsWindow, IsWindowVisible, KillTimer,
     LoadCursorW, MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SendMessageW,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SendMessageW,
     SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE,
     WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
@@ -58,8 +58,8 @@ use desktop::{DesktopLayout, MonitorInfo, SecondMonitorMode, WorkerTarget};
 use loop_cache::{LoopState, RamLoopCache};
 use panel::{ControlPanel, PanelCommand, PanelView};
 use renderer::{
-    DisplayMode, FontPreset, GdiRenderer, IslandContent, IslandSize, IslandStyle, LyricStyle,
-    MonitorRenderSlot,
+    DisplayMode, FontPreset, GdiRenderer, IslandContent, IslandSize, IslandStyle, IslandTheme,
+    LyricStyle, MonitorRenderSlot,
 };
 use taskbar_fx::TaskbarStyle;
 use terminal::TerminalBuffer;
@@ -72,7 +72,7 @@ const TIMER_TASKBAR_FX: usize = 3;
 const TIMER_CARET: usize = 5;
 const TIMER_PANEL: usize = 6;
 const WATCHDOG_INTERVAL_MS: u32 = 500;
-const TASKBAR_FX_INTERVAL_MS: u32 = 1200;
+const TASKBAR_FX_INTERVAL_MS: u32 = 5000;
 
 fn frame_interval_for_fps(fps: u32) -> u32 {
     if fps >= 60 { 16 } else { 33 }
@@ -136,6 +136,7 @@ struct AppState {
     panel_timer_active: bool,
     sleep_cause: [HWND; 2],
     minimizing: Option<(HWND, Instant)>,
+    last_sleep_check: Instant,
     pause_started: [Option<Instant>; 2],
     inks: Vec<(String, u32)>,
     bg: Option<u32>,
@@ -150,6 +151,8 @@ struct AppState {
     island_size1: IslandSize,
     island_style0: IslandStyle,
     island_style1: IslandStyle,
+    island_theme0: IslandTheme,
+    island_theme1: IslandTheme,
     island_content0: IslandContent,
     island_content1: IslandContent,
     island_bass0: bool,
@@ -263,15 +266,17 @@ impl AppState {
     }
 
     fn sync_lyrics_mode(&mut self) {
+        let m0_awake = !self.effective_paused_mon(0);
         let m1_on = self.second_mode != SecondMonitorMode::Off && self.monitors.len() >= 2;
-        let want_lyrics = self.lyrics_on
-            || (self.island0 && matches!(self.island_content0, IslandContent::Lyrics | IslandContent::Combo))
-            || (m1_on && self.island1 && matches!(self.island_content1, IslandContent::Lyrics | IslandContent::Combo));
+        let m1_awake = m1_on && !self.effective_paused_mon(1);
+        let want_lyrics = (self.lyrics_on && (m0_awake || m1_awake))
+            || (m0_awake && self.island0 && matches!(self.island_content0, IslandContent::Lyrics | IslandContent::Combo))
+            || (m1_awake && self.island1 && matches!(self.island_content1, IslandContent::Lyrics | IslandContent::Combo));
         let want_media = want_lyrics
-            || self.mode0 == DisplayMode::CmdWindow
-            || (m1_on && self.mode1 == DisplayMode::CmdWindow)
-            || (self.island0 && (self.island_content0 != IslandContent::Eq || self.island_auto_hide0))
-            || (m1_on && self.island1 && (self.island_content1 != IslandContent::Eq || self.island_auto_hide1));
+            || (m0_awake && self.mode0 == DisplayMode::CmdWindow)
+            || (m1_awake && self.mode1 == DisplayMode::CmdWindow)
+            || (m0_awake && self.island0 && (self.island_content0 != IslandContent::Eq || self.island_auto_hide0))
+            || (m1_awake && self.island1 && (self.island_content1 != IslandContent::Eq || self.island_auto_hide1));
         self.lyrics.set_mode(want_media, want_lyrics);
         self.lyric_line = if want_lyrics && !self.user_paused { self.lyrics.current() } else { None };
         self.track_label = if want_media { self.lyrics.track_label() } else { None };
@@ -311,6 +316,7 @@ impl AppState {
         }
         self.loop0.set_paused(p0);
         self.loop1.set_paused(p1);
+        self.sync_lyrics_mode();
         self.update_frame_timer();
     }
 
@@ -368,6 +374,8 @@ impl AppState {
             island_size1: self.island_size1,
             island_style0: self.island_style0,
             island_style1: self.island_style1,
+            island_theme0: self.island_theme0,
+            island_theme1: self.island_theme1,
             island_content0: self.island_content0,
             island_content1: self.island_content1,
             island_bass0: self.island_bass0,
@@ -460,18 +468,36 @@ impl AppState {
         }
         self.monitors = desktop::enumerate_monitors();
         let host = self.worker.map_or(0, |w| w.host);
-        self.layout = desktop::compute_layout(host, &self.monitors);
+        let new_layout = desktop::compute_layout(host, &self.monitors);
+        let layout_changed = new_layout.host_x != self.layout.host_x
+            || new_layout.host_y != self.layout.host_y
+            || new_layout.width != self.layout.width
+            || new_layout.height != self.layout.height
+            || new_layout.monitors.len() != self.layout.monitors.len()
+            || new_layout.monitors.iter().zip(self.layout.monitors.iter()).any(|(a, b)| {
+                a.monitor_rect.left != b.monitor_rect.left
+                    || a.monitor_rect.top != b.monitor_rect.top
+                    || a.monitor_rect.right != b.monitor_rect.right
+                    || a.monitor_rect.bottom != b.monitor_rect.bottom
+                    || a.work_rect.left != b.work_rect.left
+                    || a.work_rect.top != b.work_rect.top
+                    || a.work_rect.right != b.work_rect.right
+                    || a.work_rect.bottom != b.work_rect.bottom
+            });
+        self.layout = new_layout;
 
         unsafe {
-            SetWindowPos(
-                self.wallpaper_hwnd,
-                0,
-                self.layout.host_x,
-                self.layout.host_y,
-                self.layout.width,
-                self.layout.height,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
+            if layout_changed {
+                SetWindowPos(
+                    self.wallpaper_hwnd,
+                    0,
+                    self.layout.host_x,
+                    self.layout.host_y,
+                    self.layout.width,
+                    self.layout.height,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_ASYNCWINDOWPOS,
+                );
+            }
             let dpi = GetDpiForWindow(self.wallpaper_hwnd).max(96);
             self.renderer.ensure_fonts(
                 self.wallpaper_hwnd,
@@ -708,6 +734,7 @@ impl AppState {
             island_on: self.island_visible0(),
             island_size: self.island_size0,
             island_style: self.island_style0,
+            island_theme: self.island_theme0,
             island_content: self.eff_island_content(self.island_content0),
             island_bass: self.island_bass0,
             bass: self.audio_bands.bass,
@@ -730,6 +757,7 @@ impl AppState {
             island_on: self.island_visible1(),
             island_size: self.island_size1,
             island_style: self.island_style1,
+            island_theme: self.island_theme1,
             island_content: self.eff_island_content(self.island_content1),
             island_bass: self.island_bass1,
             bass: self.audio_bands.bass,
@@ -752,6 +780,7 @@ impl AppState {
             self.island_visible1(),
             self.island_size1,
             self.island_style1,
+            self.island_theme1,
             self.eff_island_content(self.island_content1),
             self.island_bass1,
             lyric_style,
@@ -1067,6 +1096,7 @@ impl AppState {
                     island_on: self.island_visible0(),
                     island_size: self.island_size0,
                     island_style: self.island_style0,
+                    island_theme: self.island_theme0,
                     island_content: eff_ic0,
                     island_bass: self.island_bass0,
                     bass: self.audio_bands.bass,
@@ -1089,6 +1119,7 @@ impl AppState {
                     island_on: self.island_visible1(),
                     island_size: self.island_size1,
                     island_style: self.island_style1,
+                    island_theme: self.island_theme1,
                     island_content: eff_ic1,
                     island_bass: self.island_bass1,
                     bass: self.audio_bands.bass,
@@ -1106,6 +1137,7 @@ impl AppState {
                     self.island_visible1(),
                     self.island_size1,
                     self.island_style1,
+                    self.island_theme1,
                     eff_ic1,
                     self.island_bass1,
                     lyric_style,
@@ -1215,36 +1247,32 @@ impl AppState {
 
     fn on_window_event(&mut self, event: u32, hwnd: HWND) {
         const MINIMIZE_START: u32 = 0x16;
-        const LOCATION_CHANGE: u32 = 0x800B;
-        if event == LOCATION_CHANGE {
-            let fg = unsafe { GetForegroundWindow() };
-            if hwnd == 0 || (hwnd != self.sleep_cause[0] && hwnd != self.sleep_cause[1] && hwnd != fg) {
-                return;
-            }
-        }
         if event == MINIMIZE_START {
             self.minimizing = Some((hwnd, Instant::now()));
+        } else if self.last_sleep_check.elapsed().as_millis() < 80 {
+            return;
         }
+        self.last_sleep_check = Instant::now();
         self.update_sleep();
     }
 
     fn on_watchdog_tick(&mut self) {
-
         let worker_valid = self
             .worker
             .is_some_and(|w| desktop::is_worker_target_valid(self.wallpaper_hwnd, w));
         if !worker_valid {
             logger::warn("Desktop WorkerW lost (explorer restart?); reattaching wallpaper");
             self.attach_wallpaper_window();
+            if self.hide_icons {
+                desktop::set_desktop_icons_visible(false);
+            }
         } else if let Some(worker) = self.worker {
             desktop::ensure_z_order(self.wallpaper_hwnd, worker);
         }
 
+        self.last_sleep_check = Instant::now();
         self.update_sleep();
 
-        if self.hide_icons {
-            desktop::set_desktop_icons_visible(false);
-        }
         if !self.widget.is_added() {
             self.widget.attach(self.controller_hwnd);
         }
@@ -1842,6 +1870,20 @@ impl AppState {
                 self.save_config();
                 self.invalidate_panel();
             }
+            PanelCommand::SetIslandTheme(th) => {
+                let edit_m1 = self.second_mode != SecondMonitorMode::Off
+                    && self.monitors.len() >= 2
+                    && self.panel.selected_monitor_tab == 1;
+                if edit_m1 {
+                    self.island_theme1 = th;
+                } else {
+                    self.island_theme0 = th;
+                }
+                self.force_redraw = true;
+                self.redraw_now();
+                self.save_config();
+                self.invalidate_panel();
+            }
             PanelCommand::LyricsNudge(d) => {
                 self.lyrics.nudge(d);
                 self.invalidate_panel();
@@ -1905,6 +1947,8 @@ impl AppState {
                     self.island_size1 = d.island_size1;
                     self.island_style0 = d.island_style0;
                     self.island_style1 = d.island_style1;
+                    self.island_theme0 = d.island_theme0;
+                    self.island_theme1 = d.island_theme1;
                     self.island_content0 = d.island_content0;
                     self.island_content1 = d.island_content1;
                     self.island_bass0 = d.island_bass0;
@@ -2064,6 +2108,9 @@ unsafe extern "system" fn controller_wnd_proc(
                 if let Some(app) = guard.as_mut() {
                     logger::info("TaskbarCreated received; restoring WorkerW and Tray Icon");
                     app.attach_wallpaper_window();
+                    if app.hide_icons {
+                        desktop::set_desktop_icons_visible(false);
+                    }
                     app.widget.reattach();
                     app.widget.render();
                     if app.taskbar_style != TaskbarStyle::Normal {
@@ -2173,6 +2220,8 @@ unsafe extern "system" fn controller_wnd_proc(
                             island_size1: app.island_size1,
                             island_style0: app.island_style0,
                             island_style1: app.island_style1,
+                            island_theme0: app.island_theme0,
+                            island_theme1: app.island_theme1,
                             island_content0: app.island_content0,
                             island_content1: app.island_content1,
                             island_bass0: app.island_bass0,
@@ -2434,7 +2483,7 @@ unsafe extern "system" fn controller_wnd_proc(
                         } else if wparam == TIMER_WATCHDOG {
                             app.on_watchdog_tick();
                         } else if wparam == TIMER_TASKBAR_FX && app.taskbar_style != TaskbarStyle::Normal {
-                            taskbar_fx::apply_taskbar_style(app.taskbar_style);
+                            taskbar_fx::ensure_taskbar_style_alive(app.taskbar_style);
                         }
                     }
                 }
@@ -2447,7 +2496,7 @@ unsafe extern "system" fn controller_wnd_proc(
                     if let Some(app) = guard.as_mut() {
                         app.sync_layout_and_resize();
                         if app.taskbar_style != TaskbarStyle::Normal {
-                            taskbar_fx::apply_taskbar_style(app.taskbar_style);
+                            taskbar_fx::ensure_taskbar_style_alive(app.taskbar_style);
                         }
                     }
                 }
@@ -2816,6 +2865,7 @@ fn main() {
             panel_timer_active: false,
             sleep_cause: [0, 0],
             minimizing: None,
+            last_sleep_check: Instant::now(),
             pause_started: [None, None],
             inks: saved_cfg.inks.clone(),
             bg: saved_cfg.bg,
@@ -2843,6 +2893,8 @@ fn main() {
             island_size1: saved_cfg.island_size1,
             island_style0: saved_cfg.island_style0,
             island_style1: saved_cfg.island_style1,
+            island_theme0: saved_cfg.island_theme0,
+            island_theme1: saved_cfg.island_theme1,
             island_content0: saved_cfg.island_content0,
             island_content1: saved_cfg.island_content1,
             island_bass0: saved_cfg.island_bass0,
@@ -2932,7 +2984,6 @@ fn main() {
         {
             use windows_sys::Win32::UI::Accessibility::SetWinEventHook;
             SetWinEventHook(0x3, 0x17, 0, Some(win_event_proc), 0, 0, 2);
-            SetWinEventHook(0x800B, 0x800B, 0, Some(win_event_proc), 0, 0, 2);
         }
 
 

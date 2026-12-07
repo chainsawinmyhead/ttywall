@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use crate::desktop::SecondMonitorMode;
 use crate::logger;
-use crate::renderer::{DisplayMode, FontPreset, IslandContent, IslandSize, IslandStyle};
+use crate::renderer::{DisplayMode, FontPreset, IslandContent, IslandSize, IslandStyle, IslandTheme};
 use crate::taskbar_fx::TaskbarStyle;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +64,8 @@ pub struct AppConfig {
     pub island_size1: IslandSize,
     pub island_style0: IslandStyle,
     pub island_style1: IslandStyle,
+    pub island_theme0: IslandTheme,
+    pub island_theme1: IslandTheme,
     pub island_content0: IslandContent,
     pub island_content1: IslandContent,
     pub island_bass0: bool,
@@ -111,6 +113,8 @@ impl Default for AppConfig {
             island_size1: IslandSize::Medium,
             island_style0: IslandStyle::Pill,
             island_style1: IslandStyle::Pill,
+            island_theme0: IslandTheme::Dark,
+            island_theme1: IslandTheme::Dark,
             island_content0: IslandContent::Eq,
             island_content1: IslandContent::Eq,
             island_bass0: true,
@@ -155,6 +159,22 @@ fn serialize_island_style(s: IslandStyle) -> &'static str {
     match s {
         IslandStyle::Pill => "pill",
         IslandStyle::Notch => "notch",
+    }
+}
+
+fn parse_island_theme(v: &str) -> IslandTheme {
+    match v {
+        "adaptive" => IslandTheme::Adaptive,
+        "oled" => IslandTheme::Oled,
+        _ => IslandTheme::Dark,
+    }
+}
+
+fn serialize_island_theme(t: IslandTheme) -> &'static str {
+    match t {
+        IslandTheme::Dark => "dark",
+        IslandTheme::Adaptive => "adaptive",
+        IslandTheme::Oled => "oled",
     }
 }
 
@@ -340,6 +360,8 @@ pub fn load() -> AppConfig {
             "island_size1" => cfg.island_size1 = parse_island_size(v),
             "island_style0" => cfg.island_style0 = parse_island_style(v),
             "island_style1" => cfg.island_style1 = parse_island_style(v),
+            "island_theme0" => cfg.island_theme0 = parse_island_theme(v),
+            "island_theme1" => cfg.island_theme1 = parse_island_theme(v),
             "island_content0" => cfg.island_content0 = parse_island_content(v),
             "island_content1" => cfg.island_content1 = parse_island_content(v),
             "island_bass0" => cfg.island_bass0 = v != "0",
@@ -427,11 +449,13 @@ pub fn save(cfg: &AppConfig) {
     body.push_str(if cfg.island0 { "dynamic_island0=1\n" } else { "dynamic_island0=0\n" });
     body.push_str(if cfg.island1 { "dynamic_island1=1\n" } else { "dynamic_island1=0\n" });
     body.push_str(&format!(
-        "island_size0={}\nisland_size1={}\nisland_style0={}\nisland_style1={}\nisland_content0={}\nisland_content1={}\nisland_bass0={}\nisland_bass1={}\nisland_auto_hide0={}\nisland_auto_hide1={}\n",
+        "island_size0={}\nisland_size1={}\nisland_style0={}\nisland_style1={}\nisland_theme0={}\nisland_theme1={}\nisland_content0={}\nisland_content1={}\nisland_bass0={}\nisland_bass1={}\nisland_auto_hide0={}\nisland_auto_hide1={}\n",
         serialize_island_size(cfg.island_size0),
         serialize_island_size(cfg.island_size1),
         serialize_island_style(cfg.island_style0),
         serialize_island_style(cfg.island_style1),
+        serialize_island_theme(cfg.island_theme0),
+        serialize_island_theme(cfg.island_theme1),
         serialize_island_content(cfg.island_content0),
         serialize_island_content(cfg.island_content1),
         cfg.island_bass0 as u8,

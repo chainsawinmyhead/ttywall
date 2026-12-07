@@ -71,6 +71,14 @@ pub enum IslandStyle {
     Notch,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum IslandTheme {
+    #[default]
+    Dark,
+    Adaptive,
+    Oled,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IslandContent {
     Eq,
@@ -107,6 +115,7 @@ pub struct MonitorRenderSlot<'a> {
     pub island_on: bool,
     pub island_size: IslandSize,
     pub island_style: IslandStyle,
+    pub island_theme: IslandTheme,
     pub island_content: IslandContent,
     pub island_bass: bool,
     pub bass: f32,
@@ -542,6 +551,7 @@ struct IslandAnim {
     alpha: f32,
     size: IslandSize,
     style: IslandStyle,
+    theme: IslandTheme,
     content: IslandContent,
     bass_move: bool,
     text_key: String,
@@ -552,6 +562,9 @@ struct IslandAnim {
     high: f32,
     wave: f32,
     prog_q: i32,
+    body_rgb: [f32; 3],
+    accent_rgb: [f32; 3],
+    theme_init: bool,
     last_tick: Option<Instant>,
     active_anim: bool,
 }
@@ -563,6 +576,7 @@ impl IslandAnim {
             alpha: 0.0,
             size: IslandSize::Medium,
             style: IslandStyle::Pill,
+            theme: IslandTheme::Dark,
             content: IslandContent::Eq,
             bass_move: true,
             text_key: String::new(),
@@ -573,6 +587,9 @@ impl IslandAnim {
             high: 0.0,
             wave: 0.0,
             prog_q: -1,
+            body_rgb: [15.0, 16.0, 19.0],
+            accent_rgb: [208.0, 214.0, 226.0],
+            theme_init: false,
             last_tick: None,
             active_anim: false,
         }
@@ -590,11 +607,13 @@ impl IslandAnim {
         on: bool,
         size: IslandSize,
         style: IslandStyle,
+        theme: IslandTheme,
         content: IslandContent,
         bass_move: bool,
         text_key: &str,
         target_extra_w: f32,
         progress: Option<f32>,
+        adaptive_palette: Option<([f32; 3], [f32; 3])>,
         bass_in: f32,
         punch_in: f32,
         mid_in: f32,
@@ -611,12 +630,14 @@ impl IslandAnim {
         self.prog_q = if content == IslandContent::Eq { -1 } else { pq };
         let shape_changed = self.size != size
             || self.style != style
+            || self.theme != theme
             || self.content != content
             || self.bass_move != bass_move
             || self.on != on
             || text_changed;
         self.size = size;
         self.style = style;
+        self.theme = theme;
         self.content = content;
         self.bass_move = bass_move;
         if text_changed {
@@ -648,9 +669,127 @@ impl IslandAnim {
             self.wave = (self.wave + dt * (5.0 + 9.0 * self.punch)) % std::f32::consts::TAU;
             busy = true;
         }
+        if let Some((target_body, target_acc)) = adaptive_palette {
+            if !self.theme_init {
+                self.body_rgb = target_body;
+                self.accent_rgb = target_acc;
+                self.theme_init = true;
+            } else {
+                let mut color_busy = false;
+                for k in 0..3 {
+                    let db = target_body[k] - self.body_rgb[k];
+                    if db.abs() > 0.25 {
+                        self.body_rgb[k] += db * (1.0 - (-dt * 5.5).exp());
+                        color_busy = true;
+                    } else {
+                        self.body_rgb[k] = target_body[k];
+                    }
+                    let da = target_acc[k] - self.accent_rgb[k];
+                    if da.abs() > 0.25 {
+                        self.accent_rgb[k] += da * (1.0 - (-dt * 5.5).exp());
+                        color_busy = true;
+                    } else {
+                        self.accent_rgb[k] = target_acc[k];
+                    }
+                }
+                busy |= color_busy;
+            }
+        }
         self.active_anim = busy;
         busy || shape_changed
     }
+}
+
+/// Samples the active terminal wallpaper buffer into a `(dark_body_rgb, bright_accent_rgb)` pair
+/// so `IslandTheme::Adaptive` matches any preset, `.bat`, photo, GIF, or MP4 wallpaper.
+fn sample_wallpaper_palette(buf: &TerminalBuffer) -> ([f32; 3], [f32; 3]) {
+    if buf.cols == 0 || buf.rows == 0 || buf.cells.is_empty() {
+        return ([15.0, 16.0, 19.0], [208.0, 214.0, 226.0]);
+    }
+    let sx_cnt = 10usize.min(buf.cols);
+    let sy_cnt = 6usize.min(buf.rows);
+    let mut sum = [0.0f32; 3];
+    let mut w_sum = 0.0f32;
+    let mut acc_sum = [0.0f32; 3];
+    let mut acc_w = 0.0f32;
+
+    for iy in 0..sy_cnt {
+        let y = ((iy * 2 + 1) * buf.rows) / (sy_cnt * 2);
+        for ix in 0..sx_cnt {
+            let x = ((ix * 2 + 1) * buf.cols) / (sx_cnt * 2);
+            let c = buf.cells[y * buf.cols + x];
+            let br = (c.bg & 0xff) as f32;
+            let bg = ((c.bg >> 8) & 0xff) as f32;
+            let bb = ((c.bg >> 16) & 0xff) as f32;
+            let fr = (c.fg & 0xff) as f32;
+            let fg = ((c.fg >> 8) & 0xff) as f32;
+            let fb = ((c.fg >> 16) & 0xff) as f32;
+
+            let k = match c.ch {
+                ' ' => 0.0,
+                '░' => 0.25,
+                '▒' | '▀' | '▄' => 0.5,
+                '▓' => 0.75,
+                '█' => 1.0,
+                _ => 0.45,
+            };
+            let r = br + (fr - br) * k;
+            let g = bg + (fg - bg) * k;
+            let b = bb + (fb - bb) * k;
+            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            let w = 0.25 + (lum / 255.0).clamp(0.0, 1.0);
+            sum[0] += r * w;
+            sum[1] += g * w;
+            sum[2] += b * w;
+            w_sum += w;
+
+            let max_c = r.max(g).max(b);
+            let min_c = r.min(g).min(b);
+            let sat = max_c - min_c;
+            if max_c > 18.0 {
+                let aw = (sat + 10.0) * (0.3 + lum / 255.0);
+                acc_sum[0] += r * aw;
+                acc_sum[1] += g * aw;
+                acc_sum[2] += b * aw;
+                acc_w += aw;
+            }
+        }
+    }
+
+    let avg = if w_sum > 0.0 {
+        [sum[0] / w_sum, sum[1] / w_sum, sum[2] / w_sum]
+    } else {
+        [15.0, 16.0, 19.0]
+    };
+    let avg_lum = (0.299 * avg[0] + 0.587 * avg[1] + 0.114 * avg[2]).max(1.0);
+
+    // Keep the island backdrop rich and dark (16..38 lum) so white track/lyrics always stay crisp,
+    // while boosting color tint so it visibly tracks the wallpaper mood.
+    let target_lum = if avg_lum < 12.0 {
+        16.0
+    } else {
+        avg_lum.clamp(16.0, 38.0)
+    };
+    let lum_scale = target_lum / avg_lum;
+    let body = std::array::from_fn(|k| {
+        let scaled = avg[k] * lum_scale;
+        (target_lum + (scaled - target_lum) * 1.38).clamp(8.0, 56.0)
+    });
+
+    let acc_raw = if acc_w > 0.0 {
+        [acc_sum[0] / acc_w, acc_sum[1] / acc_w, acc_sum[2] / acc_w]
+    } else {
+        [208.0, 214.0, 226.0]
+    };
+    let acc_lum = (0.299 * acc_raw[0] + 0.587 * acc_raw[1] + 0.114 * acc_raw[2]).max(1.0);
+    let acc_target = acc_lum.clamp(178.0, 228.0);
+    let acc_scale = acc_target / acc_lum;
+    let accent = std::array::from_fn(|k| {
+        let s = acc_raw[k] * acc_scale;
+        (acc_target + (s - acc_target) * 1.18).clamp(90.0, 252.0)
+    });
+
+    (body, accent)
 }
 
 pub struct GdiRenderer {
@@ -1003,6 +1142,7 @@ impl GdiRenderer {
         island1: bool,
         island1_size: IslandSize,
         island1_style: IslandStyle,
+        island1_theme: IslandTheme,
         island1_content: IslandContent,
         island1_bass: bool,
         lyric_style: LyricStyle,
@@ -1120,15 +1260,22 @@ impl GdiRenderer {
                                 island1_content,
                                 sync_tkey,
                             );
+                            let sync_palette = if island1_theme == IslandTheme::Adaptive {
+                                Some(sample_wallpaper_palette(slot0.buf))
+                            } else {
+                                None
+                            };
                             let mut isl1_dirty = self.island_anim[1].update(
                                 island1,
                                 island1_size,
                                 island1_style,
+                                island1_theme,
                                 island1_content,
                                 island1_bass,
                                 sync_tkey,
                                 target_extra1,
                                 slot0.track_progress,
+                                sync_palette,
                                 slot0.bass,
                                 slot0.bass_punch,
                                 slot0.mid,
@@ -1506,15 +1653,22 @@ impl GdiRenderer {
             slot.island_content,
             tkey,
         );
+        let palette = if slot.island_theme == IslandTheme::Adaptive {
+            Some(sample_wallpaper_palette(slot.buf))
+        } else {
+            None
+        };
         let mut island_dirty = self.island_anim[sidx].update(
             slot.island_on,
             slot.island_size,
             slot.island_style,
+            slot.island_theme,
             slot.island_content,
             slot.island_bass,
             tkey,
             target_extra_w,
             slot.track_progress,
+            palette,
             slot.bass,
             slot.bass_punch,
             slot.mid,
@@ -2778,9 +2932,37 @@ impl GdiRenderer {
             }
         }
 
-        let rim_lum = if notch { 40.0 + 20.0 * mp } else { 46.0 + 36.0 * (0.3 * mb + 0.7 * mp).clamp(0.0, 1.0) };
         let rim_w = 1.0 * scale;
-        let body_lum = if notch { (9.0, 10.0, 12.0) } else { (15.0, 16.0, 19.0) };
+        let bass_glow = (0.3 * mb + 0.7 * mp).clamp(0.0, 1.0);
+        let (body_rgb, rim_rgb, eq_tint, prog_bg_rgb, def_prog_rgb) = match st.theme {
+            IslandTheme::Dark => {
+                let rl = if notch { 40.0 + 20.0 * mp } else { 46.0 + 36.0 * bass_glow };
+                let bd = if notch { (9.0, 10.0, 12.0) } else { (15.0, 16.0, 19.0) };
+                (bd, (rl, rl + 1.0, rl + 3.0), (242.0, 244.0, 248.0), (34.0, 37.0, 46.0), (208.0, 214.0, 226.0))
+            }
+            IslandTheme::Oled => {
+                let rl = if notch { 0.0 } else { 15.0 + 18.0 * bass_glow };
+                ((0.0, 0.0, 0.0), (rl, rl, (rl + 1.0).min(255.0)), (248.0, 249.0, 252.0), (14.0, 14.0, 16.0), (236.0, 238.0, 244.0))
+            }
+            IslandTheme::Adaptive => {
+                let k = if notch { 0.78 } else { 1.0 };
+                let bd = (st.body_rgb[0] * k, st.body_rgb[1] * k, st.body_rgb[2] * k);
+                let rm_mix = 0.34 + 0.22 * bass_glow;
+                let rm = (
+                    bd.0 + (st.accent_rgb[0] - bd.0) * rm_mix,
+                    bd.1 + (st.accent_rgb[1] - bd.1) * rm_mix,
+                    bd.2 + (st.accent_rgb[2] - bd.2) * rm_mix,
+                );
+                let eq = (
+                    242.0 + (st.accent_rgb[0] - 242.0) * 0.58,
+                    244.0 + (st.accent_rgb[1] - 244.0) * 0.58,
+                    248.0 + (st.accent_rgb[2] - 248.0) * 0.58,
+                );
+                let pbg = ((bd.0 + 18.0).min(255.0), (bd.1 + 19.0).min(255.0), (bd.2 + 22.0).min(255.0));
+                let ac = (st.accent_rgb[0], st.accent_rgb[1], st.accent_rgb[2]);
+                (bd, rm, eq, pbg, ac)
+            }
+        };
         let prog_opt = if content != IslandContent::Eq { track_progress } else { None };
         let prog_y0 = top_f + pill_h - rim_w - 2.6 * scale;
         let prog_l = cx - hw + rim_w;
@@ -2791,7 +2973,7 @@ impl GdiRenderer {
                 ((c >> 8) & 0xFF) as f32,
                 (c & 0xFF) as f32,
             ),
-            None => (208.0, 214.0, 226.0),
+            None => def_prog_rgb,
         };
 
         let stride = self.width as usize;
@@ -2813,9 +2995,9 @@ impl GdiRenderer {
 
                 let cov_pill = (0.5 - d).clamp(0.0, 1.0) * alpha;
                 let inner = (0.5 - (d + rim_w)).clamp(0.0, 1.0);
-                let mut r = rim_lum + (body_lum.0 - rim_lum) * inner;
-                let mut gr = (rim_lum + 1.0) + (body_lum.1 - (rim_lum + 1.0)) * inner;
-                let mut b = (rim_lum + 3.0) + (body_lum.2 - (rim_lum + 3.0)) * inner;
+                let mut r = rim_rgb.0 + (body_rgb.0 - rim_rgb.0) * inner;
+                let mut gr = rim_rgb.1 + (body_rgb.1 - rim_rgb.1) * inner;
+                let mut b = rim_rgb.2 + (body_rgb.2 - rim_rgb.2) * inner;
 
                 if show_icon && fx < icon_cx + 7.5 * u_scale {
                     let gd = chev
@@ -2825,19 +3007,20 @@ impl GdiRenderer {
                         .min(seg_dist_2d(fx, fy, under.0, under.1));
                     let cov = (icon_half + 0.5 - gd).clamp(0.0, 1.0);
                     if cov > 0.0 {
-                        r += (icon_lum - r) * cov;
-                        gr += (icon_lum - gr) * cov;
-                        b += ((icon_lum + 2.0).min(255.0) - b) * cov;
+                        let il = icon_lum / 255.0;
+                        r += (eq_tint.0 * il - r) * cov;
+                        gr += (eq_tint.1 * il - gr) * cov;
+                        b += ((eq_tint.2 * il).min(255.0) - b) * cov;
                     }
                 } else if n_bars > 0 && fx >= eq_left && fx < eq_left + n_bars as f32 * pitch {
                     let bi = ((fx - eq_left) / pitch) as usize;
                     if bi < n_bars {
                         let local_x = (fx - eq_left) - bi as f32 * pitch;
                         if local_x <= bar_w && fy >= bar_top[bi] && fy <= bot_y {
-                            let lum = 132.0 + 114.0 * bar_en[bi];
-                            r = lum;
-                            gr = lum + 1.0;
-                            b = (lum + 4.0).min(255.0);
+                            let lum = (132.0 + 114.0 * bar_en[bi]) / 246.0;
+                            r = (eq_tint.0 * lum).min(255.0);
+                            gr = (eq_tint.1 * lum).min(255.0);
+                            b = (eq_tint.2 * lum).min(255.0);
                         }
                     }
                 }
@@ -2848,7 +3031,7 @@ impl GdiRenderer {
                         let (tr, tg, tb) = if u <= p {
                             (pr_r, pr_g, pr_b)
                         } else {
-                            (34.0, 37.0, 46.0)
+                            prog_bg_rgb
                         };
                         r += (tr - r) * v_cov;
                         gr += (tg - gr) * v_cov;
@@ -3511,10 +3694,19 @@ mod tests {
         assert!(notch_sdf(0.0, 10.0, 80.0, 28.0, 10.0, 6.0) < 0.0);
         assert!(notch_sdf(86.0, 0.5, 80.0, 28.0, 10.0, 6.0) > -2.0);
         let mut a = IslandAnim::new();
-        assert!(a.update(true, IslandSize::Large, IslandStyle::Notch, IslandContent::Eq, true, "", 0.0, None, 0.8, 0.9, 0.4, 0.2));
+        assert!(a.update(true, IslandSize::Large, IslandStyle::Notch, IslandTheme::Dark, IslandContent::Eq, true, "", 0.0, None, None, 0.8, 0.9, 0.4, 0.2));
         assert!(a.alpha > 0.0 && a.bass > 0.0 && a.punch > 0.0);
-        assert!(a.update(true, IslandSize::Medium, IslandStyle::Pill, IslandContent::Combo, true, "Artist — Track", 40.0, Some(0.45), 0.5, 0.6, 0.0, 0.0));
+        assert!(a.update(true, IslandSize::Medium, IslandStyle::Pill, IslandTheme::Adaptive, IslandContent::Combo, true, "Artist — Track", 40.0, Some(0.45), Some(([18.0, 36.0, 40.0], [130.0, 210.0, 220.0])), 0.5, 0.6, 0.0, 0.0));
         assert!(a.extra_w > 0.0);
+
+        let mut buf = TerminalBuffer::new(20, 10);
+        for c in &mut buf.cells {
+            c.ch = '█';
+            c.fg = rgb(30, 180, 120);
+            c.bg = rgb(10, 45, 32);
+        }
+        let (bd, acc) = sample_wallpaper_palette(&buf);
+        assert!(bd[1] > bd[0] && acc[1] > acc[0]);
     }
 
     #[test]
