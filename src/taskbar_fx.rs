@@ -1,13 +1,13 @@
 use std::ffi::c_void;
-use std::path::PathBuf;
-use std::ptr::null;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use windows_sys::Win32::Foundation::{BOOL, FreeLibrary, HWND, LPARAM, TRUE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowThreadProcessId, HWND_MESSAGE,
-    PostMessageW, WM_APP,
+    PostMessageW, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_APP,
 };
 
 use crate::{logger, tray};
@@ -62,8 +62,10 @@ const CLSID_TTYWALL_TAP: Guid = Guid {
     data4: [0x9A, 0x5E, 0x6B, 0x1C, 0x8D, 0x2E, 0x3F, 0x42],
 };
 
-const LEGACY_HELPER_CLASS: &str = "TtyWallTaskbarTapMsgClass";
-const LEGACY_HELPER_TITLE: &str = "TtyWallTapMsgWnd";
+const LEGACY_HELPERS: &[(&str, &str)] = &[
+    ("TtyWallTaskbarTapMsgClass", "TtyWallTapMsgWnd"),
+    ("TtyWallTapWnd_v3", "TtyWallTapMsg_v3"),
+];
 
 const WCA_ACCENT_POLICY: u32 = 19;
 const ACCENT_DISABLED: u32 = 0;
@@ -71,10 +73,12 @@ const ACCENT_ENABLE_TRANSPARENTGRADIENT: u32 = 2;
 const WM_THEMECHANGED_MSG: u32 = 0x031A;
 const WM_TAP_APPLY_STYLE: u32 = WM_APP + 42;
 const WM_TAP_DETACH: u32 = WM_APP + 43;
+const WM_TAP_GET_SHAPE_COUNT: u32 = WM_APP + 44;
 
 const E_NOT_SET: i32 = -2147023728; // HRESULT_FROM_WIN32(ERROR_NOT_FOUND) 0x80070490
 
 static DESIRED_STYLE: AtomicI32 = AtomicI32::new(0);
+static LAST_HINT_CODE: AtomicI32 = AtomicI32::new(-1);
 static TAP_CONNECTING: AtomicBool = AtomicBool::new(false);
 
 fn style_code(style: TaskbarStyle) -> i32 {
@@ -85,6 +89,9 @@ fn style_code(style: TaskbarStyle) -> i32 {
 }
 
 fn write_style_hint(code: i32) {
+    if LAST_HINT_CODE.swap(code, Ordering::AcqRel) == code {
+        return;
+    }
     let p = logger::app_data_dir().join("taskbar_style.txt");
     let _ = std::fs::write(p, code.to_string());
 }
@@ -98,9 +105,148 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     h
 }
 
+/// Grants Read+Execute on the extracted TAP DLL directory & file to `ALL APPLICATION PACKAGES` (`S-1-15-2-1`)
+/// and `Authenticated Users` (`S-1-5-11`) so `explorer.exe` / AppContainer XAML hosts never fail with `E_ACCESSDENIED`.
+fn grant_tap_rx_acl(path: &Path) {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct TrusteeW {
+        multiple_trustee: *mut TrusteeW,
+        multiple_op: i32,
+        form: i32,
+        kind: i32,
+        name: *mut u16,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct ExplicitAccessW {
+        access_permissions: u32,
+        access_mode: i32,
+        inheritance: u32,
+        trustee: TrusteeW,
+    }
+
+    unsafe {
+        let adv_w = tray::to_wide("advapi32.dll");
+        let k32_w = tray::to_wide("kernel32.dll");
+        let mut adv = GetModuleHandleW(adv_w.as_ptr());
+        let mut free_adv = false;
+        if adv == 0 {
+            adv = LoadLibraryW(adv_w.as_ptr());
+            free_adv = adv != 0;
+        }
+        let k32 = GetModuleHandleW(k32_w.as_ptr());
+        if adv == 0 || k32 == 0 {
+            return;
+        }
+
+        type ConvertSidFn = unsafe extern "system" fn(*const u16, *mut *mut c_void) -> BOOL;
+        type GetSecFn = unsafe extern "system" fn(
+            *const u16, i32, u32, *mut *mut c_void, *mut *mut c_void,
+            *mut *mut c_void, *mut *mut c_void, *mut *mut c_void,
+        ) -> u32;
+        type SetEntriesFn = unsafe extern "system" fn(u32, *const ExplicitAccessW, *const c_void, *mut *mut c_void) -> u32;
+        type SetSecFn = unsafe extern "system" fn(
+            *const u16, i32, u32, *mut c_void, *mut c_void, *const c_void, *const c_void,
+        ) -> u32;
+        type LocalFreeFn = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+
+        let (Some(p_conv), Some(p_get), Some(p_ent), Some(p_set), Some(p_free)) = (
+            GetProcAddress(adv, b"ConvertStringSidToSidW\0".as_ptr()),
+            GetProcAddress(adv, b"GetNamedSecurityInfoW\0".as_ptr()),
+            GetProcAddress(adv, b"SetEntriesInAclW\0".as_ptr()),
+            GetProcAddress(adv, b"SetNamedSecurityInfoW\0".as_ptr()),
+            GetProcAddress(k32, b"LocalFree\0".as_ptr()),
+        ) else {
+            if free_adv {
+                FreeLibrary(adv);
+            }
+            return;
+        };
+
+        let conv_sid: ConvertSidFn = std::mem::transmute(p_conv);
+        let get_sec: GetSecFn = std::mem::transmute(p_get);
+        let set_entries: SetEntriesFn = std::mem::transmute(p_ent);
+        let set_sec: SetSecFn = std::mem::transmute(p_set);
+        let local_free: LocalFreeFn = std::mem::transmute(p_free);
+
+        let path_w = tray::to_wide(&path.to_string_lossy());
+        let mut old_dacl: *mut c_void = null_mut();
+        let mut sd: *mut c_void = null_mut();
+        const SE_FILE_OBJECT: i32 = 1;
+        const DACL_SECURITY_INFORMATION: u32 = 4;
+        const GRANT_ACCESS: i32 = 1;
+        const FILE_GENERIC_READ_EXEC: u32 = 0x0012_00A9;
+        const SUB_INHERIT: u32 = 3; // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+
+        if get_sec(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut old_dacl,
+            null_mut(),
+            &mut sd,
+        ) == 0
+        {
+            let mut sids = Vec::new();
+            for s in ["S-1-15-2-1", "S-1-5-11"] {
+                let sw = tray::to_wide(s);
+                let mut sid: *mut c_void = null_mut();
+                if conv_sid(sw.as_ptr(), &mut sid) != 0 && !sid.is_null() {
+                    sids.push(sid);
+                }
+            }
+            if !sids.is_empty() {
+                let eas: Vec<ExplicitAccessW> = sids
+                    .iter()
+                    .map(|&sid| ExplicitAccessW {
+                        access_permissions: FILE_GENERIC_READ_EXEC,
+                        access_mode: GRANT_ACCESS,
+                        inheritance: SUB_INHERIT,
+                        trustee: TrusteeW {
+                            multiple_trustee: null_mut(),
+                            multiple_op: 0,
+                            form: 0, // TRUSTEE_IS_SID
+                            kind: 5, // TRUSTEE_IS_WELL_KNOWN_GROUP
+                            name: sid.cast(),
+                        },
+                    })
+                    .collect();
+                let mut new_dacl: *mut c_void = null_mut();
+                if set_entries(eas.len() as u32, eas.as_ptr(), old_dacl, &mut new_dacl) == 0
+                    && !new_dacl.is_null()
+                {
+                    let _ = set_sec(
+                        path_w.as_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        null_mut(),
+                        null_mut(),
+                        new_dacl,
+                        null_mut(),
+                    );
+                    local_free(new_dacl);
+                }
+                for sid in sids {
+                    local_free(sid);
+                }
+            }
+            if !sd.is_null() {
+                local_free(sd);
+            }
+        }
+        if free_adv {
+            FreeLibrary(adv);
+        }
+    }
+}
+
 fn ensure_tap_dll_on_disk() -> Option<PathBuf> {
     let bin_dir = logger::app_data_dir().join("bin");
     let _ = std::fs::create_dir_all(&bin_dir);
+    grant_tap_rx_acl(&bin_dir);
     let hash = fnv1a_64(EMBEDDED_TAP_DLL);
     let target_name = format!("ttywall_tap_{:08x}.dll", (hash & 0xFFFF_FFFF) as u32);
     let target_path = bin_dir.join(&target_name);
@@ -130,18 +276,19 @@ fn ensure_tap_dll_on_disk() -> Option<PathBuf> {
             return None;
         }
     }
+    grant_tap_rx_acl(&target_path);
     Some(target_path)
 }
 
 const HELPER_CLASS_W: &[u16] = &[
     b'T' as u16, b't' as u16, b'y' as u16, b'W' as u16, b'a' as u16, b'l' as u16, b'l' as u16,
     b'T' as u16, b'a' as u16, b'p' as u16, b'W' as u16, b'n' as u16, b'd' as u16, b'_' as u16,
-    b'v' as u16, b'3' as u16, 0,
+    b'v' as u16, b'4' as u16, 0,
 ];
 const HELPER_TITLE_W: &[u16] = &[
     b'T' as u16, b't' as u16, b'y' as u16, b'W' as u16, b'a' as u16, b'l' as u16, b'l' as u16,
     b'T' as u16, b'a' as u16, b'p' as u16, b'M' as u16, b's' as u16, b'g' as u16, b'_' as u16,
-    b'v' as u16, b'3' as u16, 0,
+    b'v' as u16, b'4' as u16, 0,
 ];
 
 fn find_tap_helper_hwnd() -> HWND {
@@ -150,12 +297,21 @@ fn find_tap_helper_hwnd() -> HWND {
 
 fn detach_legacy_tap_if_present() {
     unsafe {
-        let cls = tray::to_wide(LEGACY_HELPER_CLASS);
-        let title = tray::to_wide(LEGACY_HELPER_TITLE);
-        let legacy = FindWindowExW(HWND_MESSAGE, 0, cls.as_ptr(), title.as_ptr());
-        if legacy != 0 {
-            logger::info("Found legacy taskbar TAP in explorer.exe; requesting detach");
-            PostMessageW(legacy, WM_TAP_DETACH, 0, 0);
+        let mut detached = false;
+        for &(cls_s, title_s) in LEGACY_HELPERS {
+            let cls = tray::to_wide(cls_s);
+            let title = tray::to_wide(title_s);
+            let legacy = FindWindowExW(HWND_MESSAGE, 0, cls.as_ptr(), title.as_ptr());
+            if legacy != 0 {
+                logger::info(&format!(
+                    "Found legacy taskbar TAP ({}) in explorer.exe; requesting detach",
+                    cls_s
+                ));
+                PostMessageW(legacy, WM_TAP_DETACH, 0, 0);
+                detached = true;
+            }
+        }
+        if detached {
             std::thread::sleep(std::time::Duration::from_millis(140));
         }
     }
@@ -219,9 +375,10 @@ fn ensure_tap_injected_async() {
             let init_fn: InitializeXamlDiagnosticsExFn = std::mem::transmute(proc);
 
             let dll_w = tray::to_wide(&dll_path.to_string_lossy());
-            let mut final_hr = E_NOT_SET;
+            let mut last_hr = E_NOT_SET;
+            let mut attached_ok = false;
 
-            for idx in 1..=64 {
+            for idx in 1..=128 {
                 let ep = tray::to_wide(&format!("VisualDiagConnection{}", idx));
                 let hr = init_fn(
                     ep.as_ptr(),
@@ -231,32 +388,57 @@ fn ensure_tap_injected_async() {
                     &CLSID_TTYWALL_TAP,
                     null(),
                 );
-                final_hr = hr;
-                if hr != E_NOT_SET {
+                last_hr = hr;
+                if hr < 0 {
+                    continue;
+                }
+
+                // Wait for detached AdviseVisualTreeChange thread to create helper_hwnd and discover shapes.
+                let mut found_hwnd = 0;
+                let mut shape_cnt = 0usize;
+                for _ in 0..12 {
+                    found_hwnd = find_tap_helper_hwnd();
+                    if found_hwnd != 0 {
+                        let mut res: usize = 0;
+                        let ok = SendMessageTimeoutW(
+                            found_hwnd,
+                            WM_TAP_GET_SHAPE_COUNT,
+                            0,
+                            0,
+                            SMTO_ABORTIFHUNG,
+                            200,
+                            &mut res,
+                        );
+                        if ok != 0 && res > 0 {
+                            shape_cnt = res;
+                            break;
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(35));
+                }
+
+                if found_hwnd != 0 && shape_cnt > 0 {
+                    logger::info(&format!(
+                        "Taskbar XAML TAP attached cleanly (ep={}, shapes={}, dll={})",
+                        idx,
+                        shape_cnt,
+                        dll_path.display()
+                    ));
+                    let s = DESIRED_STYLE.load(Ordering::Acquire);
+                    PostMessageW(found_hwnd, WM_TAP_APPLY_STYLE, s as usize, 0);
+                    attached_ok = true;
                     break;
+                } else if found_hwnd != 0 {
+                    // Attached to a non-taskbar XAML island in explorer.exe (e.g. SnapAssist/Desktop); detach & keep scanning.
+                    PostMessageW(found_hwnd, WM_TAP_DETACH, 0, 0);
+                    std::thread::sleep(std::time::Duration::from_millis(60));
                 }
             }
 
-            if final_hr >= 0 {
-                logger::info(&format!(
-                    "Taskbar XAML TAP attached cleanly (hr=0x{:08X}, dll={})",
-                    final_hr as u32,
-                    dll_path.display()
-                ));
-                // Wait briefly for detached AdviseVisualTreeChange thread to spin up helper window.
-                for _ in 0..10 {
-                    let tap_hwnd = find_tap_helper_hwnd();
-                    if tap_hwnd != 0 {
-                        let s = DESIRED_STYLE.load(Ordering::Acquire);
-                        PostMessageW(tap_hwnd, WM_TAP_APPLY_STYLE, s as usize, 0);
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(40));
-                }
-            } else {
+            if !attached_ok {
                 logger::warn(&format!(
-                    "InitializeXamlDiagnosticsEx returned hr=0x{:08X}",
-                    final_hr as u32
+                    "Taskbar XAML TAP unavailable (last hr=0x{:08X}); using Win32 accent transparency",
+                    last_hr as u32
                 ));
             }
 
@@ -352,6 +534,9 @@ pub fn apply_taskbar_style(style: TaskbarStyle) {
     DESIRED_STYLE.store(code, Ordering::Release);
     write_style_hint(code);
 
+    // Always apply SWCA policy so both Win10/ExplorerPatcher and Win11 DWM blur layers match.
+    apply_swca_fallback(style);
+
     let tap_hwnd = find_tap_helper_hwnd();
     if tap_hwnd != 0 {
         unsafe {
@@ -359,10 +544,26 @@ pub fn apply_taskbar_style(style: TaskbarStyle) {
         }
     } else if style != TaskbarStyle::Normal {
         ensure_tap_injected_async();
-        // Fallback for non-XAML/Win10 taskbars while XAML TAP attaches
-        apply_swca_fallback(style);
+    }
+}
+
+/// Lightweight watchdog check: re-attaches the XAML TAP if Explorer restarted and also
+/// maintains SWCA transparency when running on Win10 / ExplorerPatcher / StartAllBack.
+pub fn ensure_taskbar_style_alive(style: TaskbarStyle) {
+    if style == TaskbarStyle::Normal {
+        return;
+    }
+    let code = style_code(style);
+    DESIRED_STYLE.store(code, Ordering::Release);
+    apply_swca_fallback(style);
+    let tap_hwnd = find_tap_helper_hwnd();
+    if tap_hwnd == 0 {
+        write_style_hint(code);
+        ensure_tap_injected_async();
     } else {
-        apply_swca_fallback(TaskbarStyle::Normal);
+        unsafe {
+            PostMessageW(tap_hwnd, WM_TAP_APPLY_STYLE, code as usize, 0);
+        }
     }
 }
 
@@ -375,7 +576,6 @@ pub fn detach_on_exit() {
             PostMessageW(tap_hwnd, WM_TAP_DETACH, 0, 0);
         }
         std::thread::sleep(std::time::Duration::from_millis(80));
-    } else {
-        apply_swca_fallback(TaskbarStyle::Normal);
     }
+    apply_swca_fallback(TaskbarStyle::Normal);
 }

@@ -16,9 +16,13 @@ pub const PRESETS: &[(&str, &str, &str, (u8, u8, u8))] = &[
     ("galaxy", "Галактика", "галактики", (110, 80, 230)),
     ("aurora", "Северное сияние", "сияния", (40, 240, 140)),
     ("stars", "Звёзды", "звёзд", (230, 235, 255)),
+    ("bloodmoon", "Кровавая луна", "луны", (225, 48, 62)),
+    ("sakura", "Сакура в ночи", "цветов", (255, 138, 185)),
+    ("cyberrain", "Неоновый дождь", "неона", (85, 220, 255)),
     ("fire", "Огонь", "огня", (255, 115, 45)),
     ("lava", "Лава-лампа", "лавы", (255, 85, 155)),
     ("aquarium", "Аквариум", "воды", (85, 225, 255)),
+    ("jellyfish", "Медузы", "медуз", (95, 235, 255)),
     ("snow", "Снегопад", "снега", (235, 240, 255)),
     ("bars", "Эквалайзер", "эквалайзера", (232, 232, 236)),
     ("wave", "Осциллограф", "волны", (95, 235, 195)),
@@ -42,9 +46,13 @@ const PRESETS_EN: &[(&str, &str)] = &[
     ("Galaxy", "galaxy"),
     ("Aurora", "aurora"),
     ("Stars", "stars"),
+    ("Blood Moon", "moon"),
+    ("Night Sakura", "petals"),
+    ("Neon Rain", "neon"),
     ("Campfire", "fire"),
     ("Lava Lamp", "lava"),
     ("Aquarium", "water"),
+    ("Abyssal Jellyfish", "glow"),
     ("Snowfall", "snow"),
     ("Equalizer", "equalizer"),
     ("Audio Wave", "wave"),
@@ -318,6 +326,22 @@ pub fn fill_with_aspect(
     }
     if PRESETS[i].0 == "clock" {
         clock_frame(cols, rows, &ctx, out);
+        return;
+    }
+    if PRESETS[i].0 == "bloodmoon" {
+        blood_moon_frame(cols, rows, &ctx, out);
+        return;
+    }
+    if PRESETS[i].0 == "sakura" {
+        sakura_night_frame(cols, rows, &ctx, out);
+        return;
+    }
+    if PRESETS[i].0 == "cyberrain" {
+        neon_rain_frame(cols, rows, &ctx, out);
+        return;
+    }
+    if PRESETS[i].0 == "jellyfish" {
+        jellyfish_frame(cols, rows, &ctx, out);
         return;
     }
     for y in 0..rows {
@@ -2777,15 +2801,481 @@ fn mistboat(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
             }
         }
 
-        // Pack into 24-bit half-block terminal cells ('▀').
-        out.reserve(cols * rows);
-        for ry in 0..rows {
-            let r_top = (ry * 2) * pw;
-            let r_bot = (ry * 2 + 1) * pw;
-            for rx in 0..cols {
-                out.push(cell('▀', pix[r_top + rx], pix[r_bot + rx]));
+        pack_halfblocks(pw, cols, rows, pix, out);
+    });
+}
+
+#[inline]
+fn pack_halfblocks(pw: usize, cols: usize, rows: usize, pix: &[Rgb], out: &mut Vec<Cell>) {
+    out.reserve(cols * rows);
+    for ry in 0..rows {
+        let r_top = (ry * 2) * pw;
+        let r_bot = (ry * 2 + 1) * pw;
+        for rx in 0..cols {
+            out.push(cell('▀', pix[r_top + rx], pix[r_bot + rx]));
+        }
+    }
+}
+
+thread_local! {
+    static SCENE_PIX: std::cell::RefCell<Vec<Rgb>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn blood_moon_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
+    let pw = cols.max(1);
+    let ph = (rows * 2).max(2);
+    let w = pw as f32;
+    let h = ph as f32;
+    let aspect = c.screen_aspect.unwrap_or_else(|| (w / h).max(0.5));
+    let t = c.t;
+    let bass = c.bass.clamp(0.0, 1.0);
+    let horizon = 0.545f32;
+    let accent = if c.custom { c.ink } else { (0.92, 0.17, 0.22) };
+    let moon_hi = mix(accent, (1.0, 0.80, 0.62), 0.42 + 0.12 * bass);
+    let sky_top = mix((0.02, 0.022, 0.055), accent, 0.05);
+    let sky_hor = mix((0.12, 0.045, 0.08), accent, 0.24 + 0.08 * bass);
+
+    SCENE_PIX.with_borrow_mut(|pix| {
+        pix.resize(pw * ph, sky_top);
+        let moon_cx = 0.0f32;
+        let moon_cy = horizon - 0.175;
+        let moon_r = 0.155f32;
+
+        for py in 0..ph {
+            let v = (py as f32 + 0.5) / h;
+            let row_off = py * pw;
+            for px in 0..pw {
+                let u = ((px as f32 + 0.5) / w - 0.5) * aspect;
+                if v < horizon {
+                    let sky_k = (v / horizon).clamp(0.0, 1.0);
+                    let mut col = mix(sky_top, sky_hor, sky_k.powf(1.35));
+
+                    let st = hash((px / 2) as i32, (py / 2) as i32, 811);
+                    if st > 0.992 && v < horizon - 0.09 {
+                        let tw = (t * (1.8 + 2.5 * (st * 100.0).fract()) + st * 40.0).sin() * 0.5 + 0.5;
+                        col = mix(col, (0.85, 0.88, 1.0), tw * 0.55 * (1.0 - sky_k));
+                    }
+
+                    let md = (u - moon_cx).hypot(v - moon_cy);
+                    let halo = (-md * (5.2 - 1.1 * bass)).exp() * (0.48 + 0.22 * bass);
+                    col = mix(col, accent, halo.clamp(0.0, 0.82));
+                    if md < moon_r + 0.008 {
+                        let rim = smoothstep(moon_r + 0.006, moon_r - 0.005, md);
+                        let shade = (1.0 - (md / moon_r).powi(2) * 0.28).clamp(0.4, 1.0);
+                        let crater = (noise(u * 18.0 + 2.1, v * 18.0 - 1.3, 821) - 0.5) * 0.16;
+                        let mc = mix(accent, moon_hi, (shade + crater).clamp(0.0, 1.0));
+                        col = mix(col, mc, rim);
+                    }
+
+                    let h1 = 0.042 + (u * 2.1 + 0.4).sin().abs() * 0.055 + noise(u * 4.5, 1.0, 827) * 0.045;
+                    let h2 = 0.025 + (u * 3.8 - 1.1).cos().abs() * 0.036 + noise(u * 7.2, 3.0, 829) * 0.028;
+                    if v > horizon - h1 {
+                        let m_col1 = mix((0.035, 0.020, 0.038), sky_hor, 0.26);
+                        col = mix(col, m_col1, smoothstep(horizon - h1, horizon - h1 + 0.008, v));
+                    }
+                    if v > horizon - h2 {
+                        let m_col2 = mix((0.014, 0.010, 0.020), accent, 0.06);
+                        col = mix(col, m_col2, smoothstep(horizon - h2, horizon - h2 + 0.006, v));
+                    }
+
+                    let wisp = (noise(u * 1.9 - t * 0.05, v * 6.5, 839) - 0.46).max(0.0)
+                        * smoothstep(horizon - 0.08, horizon, v);
+                    col = mix(col, sky_hor, (wisp * 0.85).clamp(0.0, 0.42));
+                    pix[row_off + px] = col;
+                } else {
+                    let p = (v - horizon).max(0.004);
+                    let depth = 0.28 / (p * p + 0.06 * 0.06).sqrt();
+                    let w_x = (depth * 2.8 - t * 1.35 + (u * 6.0 + t * 0.5).sin() * 0.6).sin();
+                    let w_y = (depth * 5.2 - t * 2.05 - u * 9.0).cos();
+                    let ripple = w_x * 0.55 + w_y * 0.45;
+
+                    let spread = 0.05 + p * 0.16 + 0.025 * bass;
+                    let refl_u = u + ripple * (0.014 + 0.018 * p);
+                    let pillar = (-(refl_u * refl_u) / (spread * spread)).exp();
+                    let glints = (0.45 + 0.55 * (ripple * 0.5 + 0.5).powf(2.0)) * pillar;
+
+                    let water_dark = mix((0.014, 0.014, 0.028), sky_hor, (-p * 9.0).exp() * 0.55);
+                    let crest_col = mix(water_dark, sky_hor, ((ripple * 0.5 + 0.5).powi(3) * 0.28).clamp(0.0, 0.35));
+                    let mut col = mix(crest_col, mix(accent, moon_hi, glints.powi(2)), (glints * (0.85 + 0.15 * bass)).clamp(0.0, 1.0));
+                    let hor_mist = (-p * 14.0).exp();
+                    col = mix(col, sky_hor, hor_mist * 0.48);
+                    pix[row_off + px] = col;
+                }
             }
         }
+        pack_halfblocks(pw, cols, rows, pix, out);
+    });
+}
+
+fn sakura_night_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
+    let pw = cols.max(1);
+    let ph = (rows * 2).max(2);
+    let w = pw as f32;
+    let h = ph as f32;
+    let aspect = c.screen_aspect.unwrap_or_else(|| (w / h).max(0.5));
+    let t = c.t;
+    let bass = c.bass.clamp(0.0, 1.0);
+
+    let petal_col = if c.custom { c.ink } else { (0.98, 0.54, 0.73) };
+    let petal_hi = mix(petal_col, (1.0, 0.93, 0.96), 0.65);
+    let sky_top = mix((0.03, 0.03, 0.09), petal_col, 0.06);
+    let sky_bot = mix((0.11, 0.07, 0.16), petal_col, 0.14 + 0.05 * bass);
+
+    SCENE_PIX.with_borrow_mut(|pix| {
+        pix.resize(pw * ph, sky_top);
+        let moon_x = 0.28 * aspect;
+        let moon_y = 0.28f32;
+
+        for py in 0..ph {
+            let v = (py as f32 + 0.5) / h;
+            let row_off = py * pw;
+            let sky_base = mix(sky_top, sky_bot, v.powf(1.2));
+            for px in 0..pw {
+                let x_n = (px as f32 + 0.5) / w;
+                let u = (x_n - 0.5) * aspect;
+                let mut col = sky_base;
+
+                let st = hash((px / 2) as i32, (py / 2) as i32, 907);
+                if st > 0.992 && v < 0.72 {
+                    let tw = (t * 1.9 + st * 45.0).sin() * 0.5 + 0.5;
+                    col = mix(col, (0.90, 0.92, 1.0), tw * 0.45 * (1.0 - v));
+                }
+
+                let md = (u - moon_x).hypot(v - moon_y);
+                let halo = (-md * 5.0).exp() * (0.36 + 0.14 * bass);
+                col = mix(col, mix((0.88, 0.90, 1.0), petal_hi, 0.25), halo.clamp(0.0, 0.65));
+                if md < 0.11 {
+                    let m_rim = smoothstep(0.11, 0.098, md);
+                    let m_tex = 1.0 - (noise(u * 22.0, v * 22.0, 911) - 0.5) * 0.12;
+                    let mc = ((0.96 * m_tex).min(1.0), (0.94 * m_tex).min(1.0), (0.98 * m_tex).min(1.0));
+                    col = mix(col, mc, m_rim);
+                }
+
+                let hill = 0.89 - (u * 1.6 + 0.6).sin() * 0.025 - (u * 3.1).cos() * 0.014;
+                if v > hill {
+                    let hk = smoothstep(hill, hill + 0.015, v);
+                    col = mix(col, mix((0.02, 0.015, 0.04), petal_col, 0.08), hk);
+                }
+                pix[row_off + px] = col;
+            }
+        }
+
+        let sway = (t * 0.85).sin() * 0.012;
+        let seg_d = |px: f32, py: f32, x0: f32, y0: f32, x1: f32, y1: f32| -> f32 {
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let l2 = (dx * dx + dy * dy).max(1e-6);
+            let k = (((px - x0) * dx + (py - y0) * dy) / l2).clamp(0.0, 1.0);
+            (px - (x0 + dx * k)).hypot(py - (y0 + dy * k))
+        };
+
+        let branches: &[(f32, f32, f32, f32, f32)] = &[
+            (-0.55 * aspect, 0.08, -0.15 * aspect + sway * 0.5, 0.24, 0.018),
+            (-0.15 * aspect + sway * 0.5, 0.24, 0.14 * aspect + sway, 0.34, 0.010),
+            (-0.26 * aspect + sway * 0.4, 0.19, -0.04 * aspect + sway, 0.09, 0.009),
+            (0.55 * aspect, 0.56, 0.22 * aspect - sway * 0.6, 0.48, 0.016),
+            (0.22 * aspect - sway * 0.6, 0.48, 0.05 * aspect - sway, 0.55, 0.009),
+        ];
+        let bark: Rgb = (0.04, 0.025, 0.05);
+        for &(ax, ay, bx, by, r) in branches {
+            let min_x = (((ax.min(bx) - 0.03) / aspect + 0.5) * w).floor().max(0.0) as i32;
+            let max_x = (((ax.max(bx) + 0.03) / aspect + 0.5) * w).ceil().min(w - 1.0) as i32;
+            let min_y = ((ay.min(by) - 0.03) * h).floor().max(0.0) as i32;
+            let max_y = ((ay.max(by) + 0.03) * h).ceil().min(h - 1.0) as i32;
+            for iy in min_y..=max_y {
+                let v = (iy as f32 + 0.5) / h;
+                for ix in min_x..=max_x {
+                    let u = ((ix as f32 + 0.5) / w - 0.5) * aspect;
+                    let d = seg_d(u, v, ax, ay, bx, by);
+                    let cov = ((r + 0.004 - d) / 0.008).clamp(0.0, 1.0);
+                    if cov > 0.01 {
+                        let idx = iy as usize * pw + ix as usize;
+                        pix[idx] = mix(pix[idx], bark, cov);
+                    }
+                }
+            }
+        }
+
+        // Crisp layered blossom clusters: small bright flowers over deeper canopy silhouettes
+        let clusters: &[(f32, f32, f32)] = &[
+            (-0.40, 0.12, 0.085), (-0.28, 0.17, 0.095), (-0.20, 0.08, 0.10), (-0.10, 0.19, 0.09),
+            (-0.02, 0.28, 0.088), (0.10, 0.33, 0.078), (-0.06, 0.09, 0.075),
+            (0.41, 0.51, 0.085), (0.28, 0.46, 0.082), (0.17, 0.50, 0.072), (0.06, 0.55, 0.065),
+        ];
+        for (pi, &(cx_n, cy_n, pr)) in clusters.iter().enumerate() {
+            let sw = sway * (0.6 + 0.4 * (pi as f32 % 2.0));
+            let cx_u = cx_n * aspect + if cx_n < 0.0 { sw } else { -sw };
+            let min_x = (((cx_u - pr * 1.15) / aspect + 0.5) * w).floor().max(0.0) as i32;
+            let max_x = (((cx_u + pr * 1.15) / aspect + 0.5) * w).ceil().min(w - 1.0) as i32;
+            let min_y = ((cy_n - pr * 1.15) * h).floor().max(0.0) as i32;
+            let max_y = ((cy_n + pr * 1.15) * h).ceil().min(h - 1.0) as i32;
+            for iy in min_y..=max_y {
+                let v = (iy as f32 + 0.5) / h;
+                for ix in min_x..=max_x {
+                    let u = ((ix as f32 + 0.5) / w - 0.5) * aspect;
+                    let dx = u - cx_u;
+                    let dy = v - cy_n;
+                    let d = dx.hypot(dy) / pr;
+                    // High-frequency floral detail + crisp silhouette edge
+                    let cl = noise(u * 26.0 + pi as f32 * 3.1, v * 26.0, 919);
+                    let florets = noise(u * 68.0 - sw * 30.0, v * 68.0 + pi as f32, 923);
+                    let shape = (1.02 - d + (cl - 0.48) * 0.46) * 4.5;
+                    let mask = shape.clamp(0.0, 1.0);
+                    if mask > 0.05 {
+                        let moon_dir = ((moon_x - u) * 0.5 + (moon_y - v) * 0.85).clamp(-0.5, 0.5);
+                        let shade = (cl * 0.45 + florets * 0.48 + moon_dir * 0.35 + (1.0 - d).max(0.0) * 0.25 + bass * 0.16).clamp(0.0, 1.0);
+                        let dark_blossom = mix(petal_col, bark, 0.45);
+                        let mid_blossom = mix(dark_blossom, petal_col, smoothstep(0.22, 0.58, shade));
+                        let bc = mix(mid_blossom, petal_hi, smoothstep(0.58, 0.92, shade));
+                        let idx = iy as usize * pw + ix as usize;
+                        pix[idx] = mix(pix[idx], bc, mask * 0.95);
+                    }
+                }
+            }
+        }
+
+        // Larger 2px drifting petals + soft spark dust
+        for ki in 0..48i32 {
+            let speed = 0.07 + 0.06 * hash(ki, 1, 929);
+            let phase = (t * speed + hash(ki, 2, 937)).fract();
+            let px_f = ((hash(ki, 3, 941) + phase * 0.52 + (t * 1.1 + ki as f32).sin() * 0.035).fract()) * w;
+            let py_f = ((hash(ki, 4, 947) + phase * 0.88).fract()) * h;
+            let ix = px_f.round() as i32;
+            let iy = py_f.round() as i32;
+            let life = (phase * PI).sin();
+            let flutter = 0.5 + 0.5 * (t * 3.2 + ki as f32 * 1.7).sin();
+            let pc = mix(petal_col, petal_hi, 0.35 + 0.65 * flutter);
+            let a = (0.55 + 0.40 * life).clamp(0.0, 0.96);
+            for &(ox, oy, mul) in &[(0, 0, 1.0f32), (1, 0, 0.65), (0, 1, 0.45)] {
+                let x2 = ix + ox;
+                let y2 = iy + oy;
+                if (ox == 0 && oy == 0 || ki % 3 == 0) && x2 >= 0 && y2 >= 0 && (x2 as usize) < pw && (y2 as usize) < ph {
+                    let idx = y2 as usize * pw + x2 as usize;
+                    pix[idx] = mix(pix[idx], pc, a * mul);
+                }
+            }
+        }
+
+        pack_halfblocks(pw, cols, rows, pix, out);
+    });
+}
+
+fn neon_rain_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
+    let pw = cols.max(1);
+    let ph = (rows * 2).max(2);
+    let w = pw as f32;
+    let h = ph as f32;
+    let t = c.t;
+    let bass = c.bass.clamp(0.0, 1.0);
+    let street_y = 0.68f32;
+
+    let cyan = if c.custom { c.ink } else { (0.24, 0.88, 1.0) };
+    let magenta = if c.custom { mix(c.ink, (1.0, 0.35, 0.72), 0.45) } else { (0.98, 0.28, 0.66) };
+    let sky_top = mix((0.02, 0.022, 0.07), cyan, 0.06);
+    let sky_hor = mix((0.09, 0.055, 0.16), magenta, 0.22 + 0.12 * bass);
+
+    SCENE_PIX.with_borrow_mut(|pix| {
+        pix.resize(pw * ph, sky_top);
+
+        for px in 0..pw {
+            let x_n = (px as f32 + 0.5) / w;
+            let b_idx = (x_n * 19.0).floor() as i32;
+            let b_local = (x_n * 19.0).fract();
+            let b_h = 0.16 + hash(b_idx, 1, 953) * 0.38;
+            let roof_v = street_y - b_h;
+            let col_tone = if b_idx % 2 == 0 { cyan } else { magenta };
+            let sign_col = if b_idx % 3 == 0 { cyan } else { magenta };
+            let has_roof_neon = hash(b_idx, 5, 967) > 0.42;
+            let has_spire = hash(b_idx, 7, 967) > 0.68 && (b_local - 0.5).abs() < 0.08;
+            let win_cell_x = ((x_n * 76.0).floor() as i32) & 1;
+
+            for py in 0..ph {
+                let v = (py as f32 + 0.5) / h;
+                let row_off = py * pw;
+                let mut col = if v < street_y {
+                    let sky_k = (v / street_y).clamp(0.0, 1.0);
+                    let mut bg = mix(sky_top, sky_hor, sky_k.powf(1.7));
+
+                    if has_spire && v > roof_v - 0.06 && v <= roof_v {
+                        bg = (0.04, 0.04, 0.07);
+                        if v < roof_v - 0.045 {
+                            let blink = 0.4 + 0.6 * (t * 3.0 + b_idx as f32).sin().max(0.0);
+                            bg = mix(bg, magenta, blink);
+                        }
+                    } else if v > roof_v {
+                        bg = (0.018, 0.018, 0.036);
+                        if v < roof_v + 0.012 && has_roof_neon {
+                            bg = mix(bg, col_tone, 0.80 + 0.20 * bass);
+                        } else if b_local > 0.22 && b_local < 0.78 && v > roof_v + 0.08 && v < roof_v + 0.14 && hash(b_idx, 9, 967) > 0.55 {
+                            // Vertical/horizontal glowing shopfront billboard bar
+                            let flick = 0.82 + 0.18 * (t * 6.0 + b_idx as f32 * 2.0).sin();
+                            bg = mix(bg, mix(sign_col, (1.0, 0.96, 1.0), 0.25), 0.75 * flick);
+                        } else if win_cell_x == 1 && (py % 3) != 0 && v > roof_v + 0.03 {
+                            let wh = hash((x_n * 76.0) as i32, py as i32 / 3, 971);
+                            if wh > 0.76 {
+                                let flick = 0.7 + 0.3 * (t * (1.2 + wh * 2.0) + wh * 20.0).sin();
+                                bg = mix(bg, mix(col_tone, (1.0, 0.92, 0.75), 0.35), 0.55 * flick);
+                            }
+                        }
+                    }
+                    bg
+                } else {
+                    // Wet dark asphalt with localized broken neon puddle streaks + soft horizon glow
+                    let dy = (v - street_y) / (1.0 - street_y);
+                    let ripple_u = x_n + (dy * 55.0 - t * 3.4 + (x_n * 14.0).cos()).sin() * 0.008 * (0.4 + dy);
+                    let r_b = (ripple_u * 19.0).floor() as i32;
+                    let r_local = (ripple_u * 19.0).fract();
+                    let r_tone = if r_b % 2 == 0 { cyan } else { magenta };
+                    let puddle = smoothstep(0.42, 0.72, noise(x_n * 9.5, dy * 14.0 + 3.0, 977));
+                    let edge_fade = (1.0 - (r_local - 0.5).abs() * 2.0).clamp(0.0, 1.0);
+                    let streak = ((noise(ripple_u * 72.0, dy * 6.0 - t * 0.6, 989) - 0.32).max(0.0) * 1.8).clamp(0.0, 1.0);
+                    let horiz_glow = (-dy * 7.5).exp() * (0.45 + 0.25 * bass);
+                    let road = mix(mix((0.015, 0.014, 0.028), sky_hor, horiz_glow.clamp(0.0, 0.65)), (0.008, 0.008, 0.018), dy * 0.7);
+                    let refl = puddle * edge_fade * streak * (1.0 - dy * 0.62) * (0.48 + 0.32 * bass);
+                    mix(road, mix(r_tone, (0.92, 0.96, 1.0), 0.20), refl.clamp(0.0, 0.78))
+                };
+
+                if v > 0.24 && v < 0.74 {
+                    let b_sh = ((noise(x_n * 4.5 + 1.2, v * 4.5, 983) - 0.58).max(0.0) * 1.2).clamp(0.0, 0.24);
+                    col = mix(col, mix(cyan, magenta, (x_n * 3.1).sin() * 0.5 + 0.5), b_sh);
+                }
+
+                pix[row_off + px] = col;
+            }
+        }
+
+        for ri in 0..95i32 {
+            let spd = 1.15 + 0.75 * hash(ri, 1, 991);
+            let phase = (t * spd + hash(ri, 2, 997)).fract();
+            let rx0 = hash(ri, 3, 1009) * w + phase * (w * 0.14);
+            let ry0 = phase * h * 1.05;
+            let len = 4 + (hash(ri, 4, 1013) * 5.0) as i32;
+            let r_col = if ri % 3 == 0 { magenta } else { cyan };
+            let r_hi = mix(r_col, (0.95, 0.98, 1.0), 0.55);
+            for k in 0..len {
+                let ix = (rx0 - k as f32 * 0.35).round() as i32;
+                let iy = (ry0 - k as f32).round() as i32;
+                if ix >= 0 && iy >= 0 && (ix as usize) < pw && (iy as usize) < ph {
+                    let idx = iy as usize * pw + ix as usize;
+                    let a = (1.0 - k as f32 / len as f32) * 0.65;
+                    pix[idx] = mix(pix[idx], r_hi, a);
+                }
+            }
+        }
+
+        pack_halfblocks(pw, cols, rows, pix, out);
+    });
+}
+
+fn jellyfish_frame(cols: usize, rows: usize, c: &Ctx, out: &mut Vec<Cell>) {
+    let pw = cols.max(1);
+    let ph = (rows * 2).max(2);
+    let w = pw as f32;
+    let h = ph as f32;
+    let aspect = c.screen_aspect.unwrap_or_else(|| (w / h).max(0.5));
+    let t = c.t;
+    let bass = c.bass.clamp(0.0, 1.0);
+
+    let accent = if c.custom { c.ink } else { (0.28, 0.88, 1.0) };
+    let secondary = if c.custom { mix(c.ink, (0.85, 0.35, 1.0), 0.45) } else { (0.88, 0.34, 0.92) };
+    let abyss_top = mix((0.015, 0.065, 0.14), accent, 0.08);
+    let abyss_bot = (0.008, 0.015, 0.045);
+
+    SCENE_PIX.with_borrow_mut(|pix| {
+        pix.resize(pw * ph, abyss_bot);
+
+        for py in 0..ph {
+            let v = (py as f32 + 0.5) / h;
+            let row_off = py * pw;
+            let base = mix(abyss_top, abyss_bot, v.powf(0.9));
+            for px in 0..pw {
+                let u = ((px as f32 + 0.5) / w - 0.5) * aspect;
+                let rays = (((u * 3.8 + v * 1.4 - t * 0.25).sin() * 0.5 + 0.5).powi(3))
+                    * (1.0 - v).powf(1.6)
+                    * (0.14 + 0.08 * bass);
+                pix[row_off + px] = mix(base, accent, rays.clamp(0.0, 0.32));
+            }
+        }
+
+        let jellies: &[(f32, f32, f32, f32, bool)] = &[
+            (0.0, 0.42, 0.14, 0.0, true),
+            (-0.32 * aspect, 0.58, 0.085, 2.1, false),
+            (0.30 * aspect, 0.34, 0.095, 4.2, true),
+        ];
+
+        for &(bx, by, sc, phase_off, is_primary) in jellies {
+            let pulse = (t * 1.65 + phase_off).sin();
+            let j_col = if is_primary { accent } else { secondary };
+            let j_core = mix(j_col, (1.0, 0.96, 1.0), 0.65);
+
+            let jx = bx + (t * 0.45 + phase_off).sin() * 0.05;
+            let jy = by - (t * 0.18 + phase_off).sin() * 0.045 - pulse * 0.015;
+            let bell_w = sc * (1.08 - 0.22 * pulse + 0.08 * bass);
+            let bell_h = sc * (0.64 + 0.14 * pulse);
+
+            let box_rx = bell_w * 3.0;
+            let min_x = (((jx - box_rx) / aspect + 0.5) * w).floor().max(0.0) as i32;
+            let max_x = (((jx + box_rx) / aspect + 0.5) * w).ceil().min(w - 1.0) as i32;
+            let min_y = ((jy - sc * 2.6) * h).floor().max(0.0) as i32;
+            let max_y = ((jy + sc * 3.1) * h).ceil().min(h - 1.0) as i32;
+
+            for iy in min_y..=max_y {
+                let v = (iy as f32 + 0.5) / h;
+                for ix in min_x..=max_x {
+                    let u = ((ix as f32 + 0.5) / w - 0.5) * aspect;
+                    let dx = u - jx;
+                    let dy = v - jy;
+                    let idx = iy as usize * pw + ix as usize;
+
+                    let box_norm = (dx / box_rx).abs().max((dy / (sc * 2.9)).abs());
+                    let aura_d = (dx / (bell_w * 1.5)).hypot((dy - sc * 0.2) / (sc * 1.6));
+                    let aura_fade = 1.0 - smoothstep(0.65, 1.0, box_norm);
+                    let aura = (-aura_d * aura_d * 2.2).exp() * aura_fade * (0.24 + 0.18 * bass);
+                    pix[idx] = mix(pix[idx], j_col, aura.clamp(0.0, 0.48));
+
+                    let rim_wave = (dx / bell_w * 9.0 + phase_off).cos() * (0.04 * bell_h);
+                    if dy <= rim_wave {
+                        let nd = (dx / bell_w).hypot(dy / bell_h);
+                        if nd < 1.05 {
+                            let shell = smoothstep(1.04, 0.88, nd);
+                            let edge_glow = smoothstep(0.35, 0.95, nd);
+                            let organ = (-((dx / (bell_w * 0.35)).powi(2) + ((dy + bell_h * 0.32) / (bell_h * 0.28)).powi(2))).exp();
+                            let bc = mix(j_col, j_core, (edge_glow * 0.55 + organ * 0.85).clamp(0.0, 1.0));
+                            pix[idx] = mix(pix[idx], bc, shell * (0.55 + 0.35 * edge_glow + 0.10 * bass));
+                        }
+                    } else if dy > rim_wave && dy < sc * 2.55 {
+                        let depth_k = (dy - rim_wave) / (sc * 2.55);
+                        let mut tent_glow = 0.0f32;
+                        for ti in -2..=2i32 {
+                            let tx0 = (ti as f32 * 0.28) * bell_w
+                                + (dy * 18.0 - t * 2.6 + ti as f32 * 1.3 + phase_off).sin()
+                                    * (0.16 * sc * depth_k);
+                            let td = (dx - tx0).abs();
+                            let thick = 0.008 * (sc / 0.14).max(0.6) * (1.0 - depth_k * 0.45);
+                            let g = smoothstep(thick * 2.2, 0.0, td) * (1.0 - depth_k).powf(0.8);
+                            tent_glow = tent_glow.max(g);
+                        }
+                        if tent_glow > 0.01 {
+                            let tc = mix(j_col, j_core, tent_glow * 0.55);
+                            pix[idx] = mix(pix[idx], tc, (tent_glow * 0.85).clamp(0.0, 0.9));
+                        }
+                    }
+                }
+            }
+        }
+
+        for pi in 0..28i32 {
+            let phase = (t * (0.09 + 0.08 * hash(pi, 1, 1021)) + hash(pi, 2, 1031)).fract();
+            let ix = (((hash(pi, 3, 1033) + (t * 0.7 + pi as f32).sin() * 0.015).fract()) * w).round() as i32;
+            let iy = (((1.0 - phase + hash(pi, 4, 1039)).fract()) * h).round() as i32;
+            let life = (phase * PI).sin();
+            if ix >= 0 && iy >= 0 && (ix as usize) < pw && (iy as usize) < ph {
+                let idx = iy as usize * pw + ix as usize;
+                let pc = if pi % 3 == 0 { secondary } else { accent };
+                pix[idx] = mix(pix[idx], mix(pc, (1.0, 1.0, 1.0), 0.5), life * 0.55);
+            }
+        }
+
+        pack_halfblocks(pw, cols, rows, pix, out);
     });
 }
 
@@ -3145,6 +3635,10 @@ mod tests {
             "eye",
             "fogwalk",
             "mistboat",
+            "bloodmoon",
+            "sakura",
+            "cyberrain",
+            "jellyfish",
             "blackhole",
             "galaxy",
             "aurora",

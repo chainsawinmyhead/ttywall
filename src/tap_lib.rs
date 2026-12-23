@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{BOOL, HMODULE, HWND, LPARAM, LRESULT, RECT, TRUE, WPARAM};
@@ -19,9 +19,12 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleHandleW, GetProcAddress, LoadLibraryW,
 };
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GetClassNameW, GetClientRect,
-    HWND_MESSAGE, PostMessageW, RegisterClassExW, WM_APP, WM_NCDESTROY, WM_PAINT, WNDCLASSEXW,
+    GetWindowThreadProcessId, HWND_MESSAGE, PostMessageW, RegisterClassExW, WM_APP,
+    WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT,
+    WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSEXW,
 };
 
 const S_OK: i32 = 0;
@@ -34,9 +37,10 @@ const CLASS_E_CLASSNOTAVAILABLE: i32 = -2147221231; // 0x80040111
 
 pub const WM_TAP_APPLY_STYLE: u32 = WM_APP + 42;
 pub const WM_TAP_DETACH: u32 = WM_APP + 43;
+pub const WM_TAP_GET_SHAPE_COUNT: u32 = WM_APP + 44;
 const SUBCLASS_ID: usize = 0x5454_5957;
-const HELPER_CLASS_NAME: &str = "TtyWallTapWnd_v3";
-const HELPER_WINDOW_TITLE: &str = "TtyWallTapMsg_v3";
+const HELPER_CLASS_NAME: &str = "TtyWallTapWnd_v4";
+const HELPER_WINDOW_TITLE: &str = "TtyWallTapMsg_v4";
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +104,7 @@ struct ParentChildRelation {
 struct TrackedShape {
     handle: u64,
     original_fill: usize, // AddRef'd IBrush* from initial get_Fill
+    applied_style: i32,   // -1 = unapplied, 0 = Normal, 1 = Clear
 }
 
 struct TapState {
@@ -128,7 +133,27 @@ impl TapState {
 
 static OBJECT_COUNT: AtomicU32 = AtomicU32::new(0);
 static CURRENT_STYLE: AtomicI32 = AtomicI32::new(0);
+static LAST_APPLIED_STYLE: AtomicI32 = AtomicI32::new(-1);
+static APPLY_PENDING: AtomicBool = AtomicBool::new(false);
 static TAP_STATE: Mutex<Option<TapState>> = Mutex::new(None);
+
+static FN_SYS_FREE_STRING: AtomicUsize = AtomicUsize::new(0);
+static FN_DEF_SUBCLASS_PROC: AtomicUsize = AtomicUsize::new(0);
+static FN_SET_WINDOW_SUBCLASS: AtomicUsize = AtomicUsize::new(0);
+static FN_REMOVE_WINDOW_SUBCLASS: AtomicUsize = AtomicUsize::new(0);
+static FN_WIN_CREATE_STRING: AtomicUsize = AtomicUsize::new(0);
+static FN_WIN_DELETE_STRING: AtomicUsize = AtomicUsize::new(0);
+static FN_RO_ACTIVATE_INSTANCE: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn get_cached_proc(slot: &AtomicUsize, dll: &str, name: &[u8]) -> Option<*const c_void> {
+    let cached = slot.load(Ordering::Acquire);
+    if cached != 0 {
+        return Some(cached as *const c_void);
+    }
+    let ptr = get_proc(dll, name)?;
+    slot.store(ptr as usize, Ordering::Release);
+    Some(ptr)
+}
 
 fn to_wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
@@ -168,7 +193,7 @@ unsafe fn sys_free_string(bstr: *const u16) {
     if bstr.is_null() {
         return;
     }
-    if let Some(p) = get_proc("oleaut32.dll", b"SysFreeString\0") {
+    if let Some(p) = get_cached_proc(&FN_SYS_FREE_STRING, "oleaut32.dll", b"SysFreeString\0") {
         let f: unsafe extern "system" fn(*const u16) = std::mem::transmute(p);
         f(bstr);
     }
@@ -277,13 +302,13 @@ unsafe fn shape_put_fill(shape: *mut c_void, brush: *mut c_void) -> i32 {
 }
 
 unsafe fn activate_winrt_class(class_name: &str) -> *mut c_void {
-    let Some(p_wcs) = get_proc("combase.dll", b"WindowsCreateString\0") else {
+    let Some(p_wcs) = get_cached_proc(&FN_WIN_CREATE_STRING, "combase.dll", b"WindowsCreateString\0") else {
         return null_mut();
     };
-    let Some(p_wds) = get_proc("combase.dll", b"WindowsDeleteString\0") else {
+    let Some(p_wds) = get_cached_proc(&FN_WIN_DELETE_STRING, "combase.dll", b"WindowsDeleteString\0") else {
         return null_mut();
     };
-    let Some(p_roa) = get_proc("combase.dll", b"RoActivateInstance\0") else {
+    let Some(p_roa) = get_cached_proc(&FN_RO_ACTIVATE_INSTANCE, "combase.dll", b"RoActivateInstance\0") else {
         return null_mut();
     };
 
@@ -342,6 +367,15 @@ unsafe extern "system" fn taskbar_subclass_proc(
     _data: usize,
 ) -> LRESULT {
     match msg {
+        WM_ERASEBKGND => {
+            if CURRENT_STYLE.load(Ordering::Acquire) != 0 {
+                let mut rc: RECT = std::mem::zeroed();
+                if GetClientRect(hwnd, &mut rc) != 0 {
+                    FillRect(wparam as isize, &rc, GetStockObject(BLACK_BRUSH));
+                }
+                return 1;
+            }
+        }
         WM_PAINT => {
             if CURRENT_STYLE.load(Ordering::Acquire) != 0 {
                 let mut rc: RECT = std::mem::zeroed();
@@ -351,6 +385,27 @@ unsafe extern "system" fn taskbar_subclass_proc(
                         FillRect(dc, &rc, GetStockObject(BLACK_BRUSH));
                         ReleaseDC(hwnd, dc);
                     }
+                }
+            }
+        }
+        WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED | WM_SETTINGCHANGE | WM_DPICHANGED => {
+            let cur = CURRENT_STYLE.load(Ordering::Acquire);
+            if cur != 0 {
+                let notify = if let Ok(mut guard) = TAP_STATE.lock() {
+                    if let Some(st) = guard.as_mut() {
+                        for item in &mut st.tracked {
+                            item.applied_style = -1;
+                        }
+                        st.helper_hwnd
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                LAST_APPLIED_STYLE.store(-1, Ordering::Release);
+                if notify != 0 {
+                    PostMessageW(notify, WM_TAP_APPLY_STYLE, cur as usize, 0);
                 }
             }
         }
@@ -364,7 +419,7 @@ unsafe extern "system" fn taskbar_subclass_proc(
         _ => {}
     }
 
-    if let Some(p) = get_proc("comctl32.dll", b"DefSubclassProc\0") {
+    if let Some(p) = get_cached_proc(&FN_DEF_SUBCLASS_PROC, "comctl32.dll", b"DefSubclassProc\0") {
         let f: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
             std::mem::transmute(p);
         f(hwnd, msg, wparam, lparam)
@@ -387,14 +442,21 @@ unsafe extern "system" fn enum_taskbars_proc(hwnd: HWND, lparam: LPARAM) -> BOOL
 }
 
 unsafe fn ensure_taskbar_subclasses(refresh_paint: bool) {
+    let cur_tid = GetCurrentThreadId();
     let mut hwnds: Vec<HWND> = Vec::new();
     EnumWindows(
         Some(enum_taskbars_proc),
         (&mut hwnds as *mut Vec<HWND>) as LPARAM,
     );
 
-    let set_sub = get_proc("comctl32.dll", b"SetWindowSubclass\0");
+    let set_sub = get_cached_proc(&FN_SET_WINDOW_SUBCLASS, "comctl32.dll", b"SetWindowSubclass\0");
     for hwnd in hwnds {
+        // SetWindowSubclass is only valid on windows owned by the calling thread.
+        let win_tid = GetWindowThreadProcessId(hwnd, null_mut());
+        if win_tid != cur_tid {
+            continue;
+        }
+        let mut added = false;
         let need_add = TAP_STATE
             .lock()
             .ok()
@@ -405,6 +467,7 @@ unsafe fn ensure_taskbar_subclasses(refresh_paint: bool) {
                 let f: unsafe extern "system" fn(HWND, SubclassProc, usize, usize) -> i32 =
                     std::mem::transmute(p);
                 if f(hwnd, taskbar_subclass_proc, SUBCLASS_ID, 0) != 0 {
+                    added = true;
                     if let Ok(mut guard) = TAP_STATE.lock() {
                         if let Some(st) = guard.as_mut() {
                             st.subclassed_hwnds.push(hwnd);
@@ -413,7 +476,7 @@ unsafe fn ensure_taskbar_subclasses(refresh_paint: bool) {
                 }
             }
         }
-        if refresh_paint {
+        if refresh_paint || added {
             InvalidateRect(hwnd, null(), 1);
         }
     }
@@ -426,12 +489,15 @@ unsafe fn remove_taskbar_subclasses() {
         .and_then(|mut g| g.as_mut().map(|s| std::mem::take(&mut s.subclassed_hwnds)))
         .unwrap_or_default();
 
-    let rem_sub = get_proc("comctl32.dll", b"RemoveWindowSubclass\0");
+    let cur_tid = GetCurrentThreadId();
+    let rem_sub = get_cached_proc(&FN_REMOVE_WINDOW_SUBCLASS, "comctl32.dll", b"RemoveWindowSubclass\0");
     for hwnd in hwnds {
-        if let Some(p) = rem_sub {
-            let f: unsafe extern "system" fn(HWND, SubclassProc, usize) -> i32 =
-                std::mem::transmute(p);
-            let _ = f(hwnd, taskbar_subclass_proc, SUBCLASS_ID);
+        if GetWindowThreadProcessId(hwnd, null_mut()) == cur_tid {
+            if let Some(p) = rem_sub {
+                let f: unsafe extern "system" fn(HWND, SubclassProc, usize) -> i32 =
+                    std::mem::transmute(p);
+                let _ = f(hwnd, taskbar_subclass_proc, SUBCLASS_ID);
+            }
         }
         InvalidateRect(hwnd, null(), 1);
     }
@@ -445,6 +511,9 @@ unsafe fn apply_brush_to_shape(
 ) -> bool {
     if diag.is_null() {
         return false;
+    }
+    if item.applied_style == style {
+        return true;
     }
     let mut insp: *mut c_void = null_mut();
     if xaml_diag_get_inspectable(diag, item.handle, &mut insp) < 0 || insp.is_null() {
@@ -463,8 +532,10 @@ unsafe fn apply_brush_to_shape(
             if item.original_fill != 0 {
                 let _ = shape_put_fill(shape, item.original_fill as *mut c_void);
             }
+            item.applied_style = 0;
         } else if !clear_brush.is_null() {
             let _ = shape_put_fill(shape, clear_brush);
+            item.applied_style = style;
         }
         com_release(shape);
     }
@@ -473,21 +544,35 @@ unsafe fn apply_brush_to_shape(
 }
 
 unsafe fn apply_style_on_ui_thread(style: i32) {
-    ensure_taskbar_subclasses(true);
+    APPLY_PENDING.store(false, Ordering::Release);
+    let prev_style = LAST_APPLIED_STYLE.swap(style, Ordering::AcqRel);
+    let style_changed = prev_style != style;
 
-    let (diag, mut items) = {
+    let (diag, mut items, need_subclasses) = {
         let Ok(mut guard) = TAP_STATE.lock() else {
             return;
         };
         let Some(st) = guard.as_mut() else {
             return;
         };
-        (
-            st.xaml_diag as *mut c_void,
-            std::mem::take(&mut st.tracked),
-        )
+        let any_dirty = st.tracked.iter().any(|x| x.applied_style != style);
+        let need_sub = style_changed || st.subclassed_hwnds.is_empty();
+        if !any_dirty && !need_sub {
+            return;
+        }
+        let taken = if any_dirty {
+            std::mem::take(&mut st.tracked)
+        } else {
+            Vec::new()
+        };
+        (st.xaml_diag as *mut c_void, taken, need_sub)
     };
-    if diag.is_null() {
+
+    if need_subclasses {
+        ensure_taskbar_subclasses(style_changed);
+    }
+
+    if diag.is_null() || items.is_empty() {
         return;
     }
 
@@ -537,13 +622,31 @@ unsafe extern "system" fn helper_wnd_proc(
             apply_style_on_ui_thread(s);
             0
         }
+        WM_TAP_GET_SHAPE_COUNT => {
+            TAP_STATE
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.tracked.len() as isize))
+                .unwrap_or(0)
+        }
         WM_TAP_DETACH => {
             CURRENT_STYLE.store(0, Ordering::Release);
             apply_style_on_ui_thread(0);
             remove_taskbar_subclasses();
             cleanup_diagnostics();
+            LAST_APPLIED_STYLE.store(-1, Ordering::Release);
             DestroyWindow(hwnd);
             0
+        }
+        WM_NCDESTROY => {
+            if let Ok(mut guard) = TAP_STATE.lock() {
+                if let Some(st) = guard.as_mut() {
+                    if st.helper_hwnd == hwnd {
+                        st.helper_hwnd = 0;
+                    }
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
@@ -749,11 +852,23 @@ unsafe extern "system" fn cb_on_visual_tree_change(
         return S_OK;
     }
 
-    let mut matched_taskbar = false;
-    let mut diag_ptr: *mut c_void = null_mut();
+    let mut notify_hwnd: HWND = 0;
 
     if let Ok(mut guard) = TAP_STATE.lock() {
         if let Some(st) = guard.as_mut() {
+            // Keep parent/type maps up to a generous cap and prune only non-taskbar leaves so
+            // TaskbarFrame / TaskbarBackground ancestor links never disappear after heavy desktop activity.
+            if st.parents.len() > 32768 {
+                let keep_types = &st.types;
+                st.parents.retain(|h, _| {
+                    keep_types
+                        .get(h)
+                        .is_some_and(|t| t.contains("Taskbar") || t.contains("Rectangle"))
+                });
+            }
+            if st.types.len() > 32768 {
+                st.types.retain(|_, t| t.contains("Taskbar") || t.contains("Rectangle"));
+            }
             if rel.parent != 0 {
                 st.parents.insert(el.handle, rel.parent);
             }
@@ -766,7 +881,7 @@ unsafe extern "system" fn cb_on_visual_tree_change(
             if (is_bg_fill || is_bg_stroke) && elem_type.contains("Rectangle") {
                 let mut cur = rel.parent;
                 let mut in_taskbar = false;
-                for _ in 0..12 {
+                for _ in 0..32 {
                     if cur == 0 {
                         break;
                     }
@@ -781,57 +896,25 @@ unsafe extern "system" fn cb_on_visual_tree_change(
                     }
                     cur = st.parents.get(&cur).copied().unwrap_or(0);
                 }
-                if in_taskbar {
-                    matched_taskbar = true;
-                    diag_ptr = st.xaml_diag as *mut c_void;
+                if in_taskbar && st.xaml_diag != 0 {
+                    if !st.tracked.iter().any(|x| x.handle == el.handle) {
+                        st.tracked.push(TrackedShape {
+                            handle: el.handle,
+                            original_fill: 0,
+                            applied_style: -1,
+                        });
+                    }
+                    notify_hwnd = st.helper_hwnd;
                 }
             }
         }
     }
 
-    if elem_name == "BackgroundFill" || elem_name == "BackgroundStroke" {
-        tap_log(&format!(
-            "Saw {} type='{}' parent={} matched_taskbar={}",
-            elem_name, elem_type, rel.parent, matched_taskbar
-        ));
-    }
-
-    if matched_taskbar {
-        if !diag_ptr.is_null() {
-            let mut item = TrackedShape {
-                handle: el.handle,
-                original_fill: 0,
-            };
-            let cur_style = CURRENT_STYLE.load(Ordering::Acquire);
-            ensure_taskbar_subclasses(cur_style != 0);
-
-            let clear_brush = if cur_style != 0 {
-                create_solid_brush(winrt_color(0, 0, 0, 0))
-            } else {
-                null_mut()
-            };
-
-            let ok = apply_brush_to_shape(diag_ptr, &mut item, clear_brush, cur_style);
-            if !clear_brush.is_null() {
-                com_release(clear_brush);
-            }
-
-            if ok {
-                if let Ok(mut guard) = TAP_STATE.lock() {
-                    if let Some(st) = guard.as_mut() {
-                        if !st.tracked.iter().any(|x| x.handle == item.handle) {
-                            st.tracked.push(item);
-                            tap_log(&format!(
-                                "Tracked taskbar rect handle={} total={}",
-                                el.handle,
-                                st.tracked.len()
-                            ));
-                        } else if item.original_fill != 0 {
-                            com_release(item.original_fill as *mut c_void);
-                        }
-                    }
-                }
-            }
+    // Defer brush mutation & subclassing out of OnVisualTreeChange to avoid re-entrant XAML deadlocks.
+    if notify_hwnd != 0 && !APPLY_PENDING.swap(true, Ordering::AcqRel) {
+        let cur_style = CURRENT_STYLE.load(Ordering::Acquire);
+        if PostMessageW(notify_hwnd, WM_TAP_APPLY_STYLE, cur_style as usize, 0) == 0 {
+            APPLY_PENDING.store(false, Ordering::Release);
         }
     }
 
@@ -925,7 +1008,7 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
         }
         return S_OK;
     }
-    tap_log("tap_set_site(site) v3 attached");
+    tap_log("tap_set_site(site) v4 attached");
 
     com_add_ref(p_unk_site);
     obj.site = p_unk_site;
@@ -941,6 +1024,11 @@ unsafe extern "system" fn tap_set_site(this: *mut c_void, p_unk_site: *mut c_voi
         tap_log("QI IID_IVisualTreeService failed");
         return E_FAIL;
     }
+
+    // Clean up any previous diagnostics state before replacing it.
+    cleanup_diagnostics();
+    LAST_APPLIED_STYLE.store(-1, Ordering::Release);
+    APPLY_PENDING.store(false, Ordering::Release);
 
     CURRENT_STYLE.store(read_style_hint(), Ordering::Release);
     if let Ok(mut guard) = TAP_STATE.lock() {
